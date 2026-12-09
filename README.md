@@ -6,12 +6,10 @@ llama.cpp in an Ollama costume: a tiny Rust proxy that speaks the Ollama API and
 flowchart LR
     A["🧩 Apps that only speak Ollama"]
     B["🎭 LlaMasquerade<br/>pretends to be Ollama"]
-    C["🦙 llama.cpp<br/>llama serve"]
-    D[("📦 Your GGUF models")]
+    C["🦙 llama.cpp<br/>+ your GGUF models"]
 
     A -- "Ollama API<br/>localhost:11434" --> B
     B -- "OpenAI API<br/>127.0.0.1:2950" --> C
-    C --> D
 ```
 
 ## Why
