@@ -1,0 +1,158 @@
+//! `proxy_settings.txt`, kept next to the exe. Created with defaults on first run.
+//!
+//! Format: one `Name:[value]` per line, `//` lines are comments.
+
+use std::io::ErrorKind;
+use std::path::PathBuf;
+
+const FILE_NAME: &str = "proxy_settings.txt";
+
+const KEY_OLLAMA: &str = "Default Ollama Address";
+const KEY_BACKEND: &str = "Output Port";
+
+const DEFAULT_OLLAMA: &str = "http://localhost:11434";
+const DEFAULT_BACKEND: &str = "http://127.0.0.1:2950";
+
+const TEMPLATE: &str = "\
+// LlaMasquerade settings. Edit the values inside [ ], then restart the proxy.
+// Delete this file to get the defaults back.
+
+// Where apps look for Ollama. Ollama's default is http://localhost:11434, so most apps find it on their own.
+// Use http://0.0.0.0:11434 to let other devices on your network connect (there's no password, so only on a trusted network).
+Default Ollama Address:[http://localhost:11434]
+
+// The llama.cpp server (llama serve / llama-server) that actually answers the requests.
+Output Port:[http://127.0.0.1:2950]
+";
+
+pub struct Settings {
+    /// As written in the file, for display.
+    pub ollama_url: String,
+    /// `host:port` to bind.
+    pub bind_addr: String,
+    /// llama.cpp base URL, no trailing slash.
+    pub backend: String,
+}
+
+pub fn load() -> Settings {
+    let path = settings_path();
+    let mut ollama = DEFAULT_OLLAMA.to_string();
+    let mut backend = DEFAULT_BACKEND.to_string();
+
+    match std::fs::read_to_string(&path) {
+        Ok(text) => {
+            for (key, value) in text.lines().filter_map(parse_line) {
+                if key.eq_ignore_ascii_case(KEY_OLLAMA) {
+                    ollama = value;
+                } else if key.eq_ignore_ascii_case(KEY_BACKEND) {
+                    backend = value;
+                } else {
+                    println!("Ignoring unknown setting \"{key}\" in {FILE_NAME}");
+                }
+            }
+            println!("Settings loaded from {}", path.display());
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => match std::fs::write(&path, TEMPLATE) {
+            Ok(()) => println!("Created settings file {}", path.display()),
+            Err(e) => println!(
+                "Permissions may not allow me to place my file here ({}): {e}\nUsing the default settings.",
+                path.display()
+            ),
+        },
+        Err(e) => println!(
+            "Couldn't read {} ({e}). Permissions may not allow me to read my file here.\nUsing the default settings.",
+            path.display()
+        ),
+    }
+
+    Settings {
+        bind_addr: to_bind_addr(&ollama),
+        ollama_url: ollama,
+        backend: to_backend_url(&backend),
+    }
+}
+
+fn settings_path() -> PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(FILE_NAME)
+}
+
+/// `Name:[value]` -> (Name, value). Brackets are optional; without them a
+/// trailing ` // comment` is cut off.
+fn parse_line(line: &str) -> Option<(String, String)> {
+    let line = line.trim();
+    if line.is_empty() || line.starts_with("//") || line.starts_with('#') {
+        return None;
+    }
+    let (key, rest) = line.split_once(':')?;
+    let value = match (rest.find('['), rest.rfind(']')) {
+        (Some(a), Some(b)) if b > a => &rest[a + 1..b],
+        _ => rest.split(" //").next().unwrap_or(""),
+    };
+    let value = value.trim();
+    (!value.is_empty()).then(|| (key.trim().to_string(), value.to_string()))
+}
+
+/// `http://localhost:11434/` -> `127.0.0.1:11434`.
+/// `localhost` is pinned to IPv4 because many apps connect to 127.0.0.1 specifically.
+fn to_bind_addr(url: &str) -> String {
+    let rest = url.split_once("://").map_or(url, |(_, r)| r);
+    let host_port = rest.split('/').next().unwrap_or(rest);
+    let (host, port) = match host_port.rsplit_once(':') {
+        Some((h, p)) if !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()) => (h, p),
+        _ => (host_port, "11434"),
+    };
+    let host = if host.is_empty() || host.eq_ignore_ascii_case("localhost") { "127.0.0.1" } else { host };
+    format!("{host}:{port}")
+}
+
+/// Accepts a full URL, `host:port`, or just a port number.
+fn to_backend_url(value: &str) -> String {
+    let value = value.trim().trim_end_matches('/');
+    if value.contains("://") {
+        value.to_string()
+    } else if value.chars().all(|c| c.is_ascii_digit()) {
+        format!("http://127.0.0.1:{value}")
+    } else {
+        format!("http://{value}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_lines() {
+        let kv = |k: &str, v: &str| Some((k.to_string(), v.to_string()));
+        assert_eq!(parse_line("Output Port:[http://127.0.0.1:2950]"), kv("Output Port", "http://127.0.0.1:2950"));
+        assert_eq!(parse_line("Output Port:http://127.0.0.1:2950 // comment"), kv("Output Port", "http://127.0.0.1:2950"));
+        assert_eq!(parse_line("// Output Port:[x]"), None);
+        assert_eq!(parse_line("Output Port:[]"), None);
+    }
+
+    #[test]
+    fn addresses() {
+        assert_eq!(to_bind_addr("http://localhost:11434/"), "127.0.0.1:11434");
+        assert_eq!(to_bind_addr("0.0.0.0:11500"), "0.0.0.0:11500");
+        assert_eq!(to_bind_addr("http://localhost"), "127.0.0.1:11434");
+        assert_eq!(to_backend_url("2950"), "http://127.0.0.1:2950");
+        assert_eq!(to_backend_url("192.168.1.5:8080/"), "http://192.168.1.5:8080");
+        assert_eq!(to_backend_url("http://127.0.0.1:2950"), "http://127.0.0.1:2950");
+    }
+
+    #[test]
+    fn template_round_trips() {
+        let pairs: Vec<_> = TEMPLATE.lines().filter_map(parse_line).collect();
+        assert_eq!(
+            pairs,
+            vec![
+                (KEY_OLLAMA.to_string(), DEFAULT_OLLAMA.to_string()),
+                (KEY_BACKEND.to_string(), DEFAULT_BACKEND.to_string()),
+            ]
+        );
+    }
+}

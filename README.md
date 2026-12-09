@@ -1,0 +1,118 @@
+# LlaMasquerade
+
+llama.cpp in an Ollama costume: a tiny Rust proxy that speaks the Ollama API and forwards to a llama.cpp server.
+
+```mermaid
+flowchart LR
+    A["🧩 Apps that only speak Ollama"]
+    B["🎭 LlaMasquerade<br/>pretends to be Ollama"]
+    C["🦙 llama.cpp<br/>llama serve"]
+    D[("📦 Your GGUF models")]
+
+    A -- "Ollama API<br/>localhost:11434" --> B
+    B -- "OpenAI API<br/>127.0.0.1:2950" --> C
+    C --> D
+```
+
+## Why
+
+An unnecessary amount of CLI, IDE plugins, and code tools would only support Ollama and I wasn't trying to download and use their specific `modelfile` format just to use the weights I already had installed.
+This lets any plugin that asks for Ollama to use models served by llama.cpp's `llama serve` (including router mode with many GGUFs) without installing Ollama or converting models. It listens on Ollama's port, 11434, so those apps find it automatically.
+
+## Features
+
+- **Model discovery:** `/api/tags`, `/api/show` and `/api/ps` list the llama.cpp router's models. The reported context length is the router's `--ctx-size` for that model.
+- **Chat:** `/api/chat`, streaming or not, with tool calls, images (vision models) and thinking/reasoning output.
+- **Generate:** `/api/generate` uses the model's chat template (like Ollama). With `raw: true` it does plain text completion.
+- **Fill-in-the-middle:** `/api/generate` with a `suffix` goes to llama.cpp's `/infill`. This only works with FIM-trained models (Qwen2.5-Coder, Seed-Coder and similar).
+- **OpenAI passthrough:** anything under `/v1/` goes to llama.cpp untouched.
+- **One log line per request**, so you can see exactly what a client calls.
+
+Not supported: pulling, deleting or creating models, embeddings, and Ollama's per-request `num_ctx` / `keep_alive` (llama.cpp's own settings decide those).
+
+## Usage
+
+Run `LlaMasquerade.exe` (double-click it or start it from a terminal). It opens a console window:
+
+```
+Settings loaded from ...\proxy_settings.txt
+
+Started LlaMasquerade proxy server
+Listening for Ollama requests on http://localhost:11434
+LLama.cpp server found on http://127.0.0.1:2950 (5 models)
+Press Ctrl+C to stop.
+
+GET /api/tags -> 200 (7 ms)
+  chat with Gemma4-12b-Uncensored (streaming)
+POST /api/chat -> 200 (412 ms)
+```
+
+In any Ollama client, pick Ollama with the default address. Your llama.cpp models show up on their own. The llama.cpp server can be started before or after the proxy.
+
+### Settings
+
+On first run the proxy creates `proxy_settings.txt` next to the exe (if it can't, it says so and uses the defaults):
+
+```
+Default Ollama Address:[http://localhost:11434]
+Output Port:[http://127.0.0.1:2950]
+```
+
+- **Default Ollama Address:** where apps look for Ollama. Use `http://0.0.0.0:11434` to allow other devices on your network. There's no password, so only do that on a trusted network.
+- **Output Port:** the llama.cpp server that answers the requests. A full URL, `host:port`, or just a port number.
+
+Edit the values inside `[ ]` and restart the proxy. Delete the file to get the defaults back.
+
+### Other backends
+
+It's built for llama.cpp, but under the hood it mostly talks plain OpenAI API (`/v1/models` and `/v1/chat/completions`). So technically you can point `Output Port` at any local OpenAI-compatible server (LM Studio, vLLM, KoboldCpp, TabbyAPI, LocalAI, Strata, and so on), and model discovery and chat should work. A few things are llama.cpp-only though:
+
+- **Fill-in-the-middle** uses llama.cpp's own `/infill` endpoint.
+- **Accurate tokens/sec** comes from llama.cpp's `timings`. Other servers fall back to plain token counts, if they send any.
+- **Context length** is read from the llama.cpp router's settings. Other servers get whatever their model list reports.
+- **Extra sampler options** (`top_k`, `min_p`, `repeat_penalty`, ...) are passed through as-is. Some servers might ignore or reject them.
+
+Cloud APIs (OpenAI, OpenRouter, ...) won't work, it's intended to be used with local models for now: the proxy doesn't send an API key.
+
+## Build from source
+
+Install the [Rust toolchain](https://rustup.rs), then:
+
+```
+cargo build --release      # target\release\LlaMasquerade.exe
+```
+
+## Architecture (for contributors and AI agents)
+
+| File | Role |
+|---|---|
+| `src/main.rs` | Startup (settings, bind, llama.cpp check), routes, request logging, Ctrl+C. |
+| `src/settings.rs` | `proxy_settings.txt` next to the exe: creates it with defaults, parses `Name:[value]` lines, normalizes addresses. |
+| `src/handlers.rs` | One handler per Ollama endpoint, the `/v1/*` passthrough, and the code that renders Ollama responses (NDJSON stream or one object). |
+| `src/convert.rs` | Translation: Ollama request bodies to llama.cpp ones, and llama.cpp's SSE stream to a stream of `Event`s. |
+| `src/icon.rs` | The 🎭 icon (gold smiling mask in front of a purple frowning one), drawn in code. Only used by `build.rs`. |
+| `build.rs` | Embeds the icon in the Windows exe (needs the Windows SDK's `rc.exe`). |
+
+Non-obvious decisions worth knowing before changing things:
+
+- **llama.cpp is always asked to stream.** If the client didn't want a stream, `handlers::reply` collects the events into one response. This keeps one response path.
+- **Ollama streams by default.** A request without `"stream"` gets NDJSON (`application/x-ndjson`), one JSON object per line.
+- **Request bodies are parsed as JSON whatever the Content-Type**, because some clients don't set it.
+- **`model:latest` is stripped to `model`.** Ollama clients add `:latest`, llama.cpp ids don't have it. Other tags (e.g. `:Q4_K_M`) are kept because they're part of llama.cpp ids.
+- **Tool calls:** Ollama sends `arguments` as an object and has no call ids. They're converted to OpenAI's string form with generated ids, and `tool` results are matched to calls in order.
+- **Stats** (`eval_count`, `eval_duration`, ...) come from llama.cpp's `timings`, so tokens/sec in clients is real.
+- **`/api/show` is partly made up:** it reports a generic `llama` architecture and the capabilities `completion`, `tools` and (if the model takes images) `vision`. The digest in `/api/tags` is a stable hash of the name, not a real sha256.
+- **`/api/version` reports `0.13.0`.** Bump `OLLAMA_VERSION` in `handlers.rs` if a client complains that Ollama is too old.
+- **`localhost` in the settings binds to 127.0.0.1**, not IPv6 `::1`, because many apps connect to 127.0.0.1 specifically.
+- **It's a plain console app, no GUI.** Double-clicking the exe opens a console; on a startup error it waits for Enter so the message can be read. Ctrl+C exits immediately (no waiting for open streams).
+- **An empty `/api/generate` prompt** is Ollama's "load the model" request; it returns `done_reason: "load"` right away without contacting llama.cpp.
+
+Reference: [stevelittlefish/llm_proxy](https://github.com/stevelittlefish/llm_proxy) (Go) was used as a reference for the API translation.
+
+## Notes
+
+- Not affiliated with Ollama or llama.cpp.
+
+## License
+
+Licensed under the [GNU GPL v3.0](LICENSE) or later.
