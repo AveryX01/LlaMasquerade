@@ -4,6 +4,8 @@ use std::collections::hash_map::DefaultHasher;
 use std::convert::Infallible;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
+#[cfg(debug_assertions)]
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::Json;
@@ -15,7 +17,10 @@ use futures_util::{Stream, StreamExt};
 use serde_json::{Value, json};
 
 use crate::AppState;
+use crate::console;
 use crate::convert::{self, Event, Kind, Stats};
+use crate::prompts;
+use crate::responses as resp_tx;
 
 type St = State<Arc<AppState>>;
 
@@ -190,10 +195,17 @@ pub async fn chat(State(st): St, body: Bytes) -> Response {
     let stream = req["stream"].as_bool().unwrap_or(true); // Ollama streams by default
     log_model("chat", &model, stream);
 
-    let backend_req = convert::chat_request(&req, &model);
+    let mut backend_req = convert::chat_request(&req, &model);
+    if let Some(ref text) = st.system_override {
+        prompts::apply_to_chat(&mut backend_req, text);
+    }
+    console::start_turn();
     match post(&st, "/v1/chat/completions", &backend_req).await {
         Ok(resp) => reply(convert::events(resp, Kind::Chat), model, Shape::Chat, stream, start).await,
-        Err(e) => e,
+        Err(e) => {
+            console::finish_turn();
+            e
+        }
     }
 }
 
@@ -253,9 +265,20 @@ async fn reply(
         let lines = events.map(move |ev| {
             let v = match ev {
                 Event::Text(t) => chunk(&model, shape, &t, None, None, None, start),
-                Event::Thinking(t) => chunk(&model, shape, "", Some(&t), None, None, start),
-                Event::ToolCalls(c) => chunk(&model, shape, "", None, Some(c), None, start),
-                Event::Done(s) => chunk(&model, shape, "", None, None, Some(&s), start),
+                Event::Thinking(t) => {
+                    console::append_reasoning(&t);
+                    chunk(&model, shape, "", Some(&t), None, None, start)
+                }
+                Event::ToolCalls(c) => {
+                    if let Some(name) = c.first().and_then(|v| v["function"]["name"].as_str()) {
+                        console::set_tool(Some(name));
+                    }
+                    chunk(&model, shape, "", None, Some(c), None, start)
+                }
+                Event::Done(s) => {
+                    console::finish_turn();
+                    chunk(&model, shape, "", None, None, Some(&s), start)
+                }
             };
             let mut line = serde_json::to_vec(&v).unwrap_or_default();
             line.push(b'\n');
@@ -326,28 +349,356 @@ fn chunk(
     o
 }
 
-// ---------------------------------------------------------------- /v1 passthrough
+// ---------------------------------------------------------------- /v1/models (Codex catalog)
 
-/// Anything under /v1 goes to llama.cpp untouched (it already speaks OpenAI).
-pub async fn passthrough(State(st): St, req: Request) -> Response {
-    let path = req.uri().path_and_query().map(|p| p.as_str()).unwrap_or("/");
-    let url = format!("{}{}", st.backend, path);
-    let mut out = st.client.request(req.method().clone(), url);
+/// GET /v1/models: Codex Desktop sends `?client_version=...` and expects its
+/// catalog schema (`{ "models": [...] }`); other clients get raw llama.cpp JSON.
+pub async fn v1_models(State(st): St, req: Request) -> Response {
+    let query = req.uri().query().unwrap_or("");
+    let is_codex = query.contains("client_version=")
+        || req
+            .headers()
+            .get("originator")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|s| s.contains("Codex"))
+        || req
+            .headers()
+            .get(header::USER_AGENT)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|s| s.contains("Codex"));
+
+    if !is_codex {
+        return passthrough(State(st), req).await;
+    }
+
+    match backend_models(&st).await {
+        Ok(models) => {
+            let catalog = resp_tx::codex_models_catalog(&models, context_length);
+            #[cfg(debug_assertions)]
+            if st.debug_captures {
+                let id = debug_capture::next_id();
+                let dir = debug_capture::capture_dir();
+                let name = format!("{id:03}_GET_v1_models_codex_catalog.json");
+                let text = serde_json::to_string_pretty(&catalog).unwrap_or_default();
+                if let Some(p) = debug_capture::write_file(&dir, &name, &text) {
+                    console::log_line(format!("  [debug] saved {}", p.display()));
+                }
+            }
+            Json(catalog).into_response()
+        }
+        Err(e) => e,
+    }
+}
+
+// ---------------------------------------------------------------- /v1/responses translator
+
+/// POST /v1/responses: translates Codex Desktop's `additional_tools` /
+/// namespaced / `custom` tools into flat function tools for llama.cpp, then
+/// maps tool calls back to the original namespace/name on the way out.
+pub async fn responses(State(st): St, req: Request) -> Response {
+    let url = format!("{}/v1/responses", st.backend);
+
+    #[cfg(debug_assertions)]
+    let capture_id = st.debug_captures.then(debug_capture::next_id);
+    #[cfg(debug_assertions)]
+    let req_headers = capture_id.map(|_| debug_capture::dump_headers(req.headers()));
+
+    let mut out = st.client.post(&url);
     for name in [header::CONTENT_TYPE, header::ACCEPT, header::AUTHORIZATION] {
         if let Some(v) = req.headers().get(&name) {
             out = out.header(name, v);
         }
     }
-    let body = reqwest::Body::wrap_stream(req.into_body().into_data_stream());
-    match out.body(body).send().await {
+
+    let bytes = match axum::body::to_bytes(req.into_body(), 64 * 1024 * 1024).await {
+        Ok(b) => b,
+        Err(e) => return error(StatusCode::BAD_REQUEST, format!("failed to read body: {e}")),
+    };
+
+    #[cfg(debug_assertions)]
+    if let (Some(id), Some(headers)) = (capture_id, req_headers) {
+        debug_capture::save_req(id, "POST", "/v1/responses", &headers, &bytes);
+    }
+
+    let (send_body, tool_map) = match serde_json::from_slice::<Value>(&bytes) {
+        Ok(parsed) => {
+            let (mut rewritten, map) = resp_tx::rewrite_request(&parsed);
+            if let Some(ref text) = st.system_override {
+                prompts::apply_to_responses(&mut rewritten, text);
+            }
+            #[cfg(debug_assertions)]
+            if let Some(id) = capture_id {
+                let dir = debug_capture::capture_dir();
+                let name = format!("{id:03}_POST_v1_responses_rewritten.json");
+                let text = serde_json::to_string_pretty(&rewritten).unwrap_or_default();
+                if let Some(p) = debug_capture::write_file(&dir, &name, &text) {
+                    console::log_line(format!("  [debug] saved {}", p.display()));
+                }
+            }
+            let encoded = serde_json::to_vec(&rewritten).unwrap_or_else(|_| bytes.to_vec());
+            (Bytes::from(encoded), map)
+        }
+        Err(_) => (bytes, std::collections::HashMap::new()),
+    };
+
+    console::start_turn();
+    match out.body(send_body).send().await {
         Ok(resp) => {
-            let mut b = Response::builder().status(resp.status());
+            let status = resp.status();
+            let content_type = resp
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_string();
+            let is_sse = content_type.contains("text/event-stream");
+
+            let mut b = Response::builder().status(status);
             if let Some(ct) = resp.headers().get(header::CONTENT_TYPE) {
                 b = b.header(header::CONTENT_TYPE, ct);
             }
+
+            #[cfg(debug_assertions)]
+            let resp_path = capture_id.map(|id| {
+                let headers = debug_capture::dump_headers(resp.headers());
+                debug_capture::save_resp_meta(id, "POST", "/v1/responses", status, &headers)
+            });
+
+            if is_sse {
+                let mut stream = resp.bytes_stream();
+                let out_stream = async_stream::stream! {
+                    let mut pending = String::new();
+                    #[cfg(debug_assertions)]
+                    let mut raw_buf: Vec<u8> = Vec::new();
+                    while let Some(item) = stream.next().await {
+                        match item {
+                            Ok(chunk) => {
+                                #[cfg(debug_assertions)]
+                                raw_buf.extend_from_slice(&chunk);
+                                pending.push_str(&String::from_utf8_lossy(&chunk));
+                                while let Some(pos) = pending.find('\n') {
+                                    let line = pending[..pos].trim_end_matches('\r').to_string();
+                                    pending.drain(..=pos);
+                                    let rewritten = resp_tx::rewrite_sse_data_line(&line, &tool_map);
+                                    resp_tx::observe_sse_event(&rewritten);
+                                    yield Ok::<_, std::io::Error>(Bytes::from(format!("{rewritten}\n")));
+                                }
+                            }
+                            Err(e) => {
+                                console::finish_turn();
+                                yield Err(std::io::Error::new(std::io::ErrorKind::Other, e));
+                                break;
+                            }
+                        }
+                    }
+                    if !pending.is_empty() {
+                        let rewritten = resp_tx::rewrite_sse_data_line(&pending, &tool_map);
+                        resp_tx::observe_sse_event(&rewritten);
+                        yield Ok::<_, std::io::Error>(Bytes::from(rewritten));
+                    }
+                    console::finish_turn();
+                    #[cfg(debug_assertions)]
+                    if let Some(ref p) = resp_path {
+                        debug_capture::save_resp_body(p, &raw_buf);
+                    }
+                };
+                b.body(Body::from_stream(out_stream)).unwrap()
+            } else {
+                let resp_bytes = resp.bytes().await.unwrap_or_default();
+                #[cfg(debug_assertions)]
+                if let Some(ref p) = resp_path {
+                    debug_capture::save_resp_body(p, &resp_bytes);
+                }
+                let final_bytes = if let Ok(mut v) = serde_json::from_slice::<Value>(&resp_bytes) {
+                    resp_tx::rewrite_response_value(&mut v, &tool_map);
+                    Bytes::from(serde_json::to_vec(&v).unwrap_or_else(|_| resp_bytes.to_vec()))
+                } else {
+                    resp_bytes
+                };
+                b.body(Body::from(final_bytes)).unwrap()
+            }
+        }
+        Err(e) => {
+            console::finish_turn();
+            unreachable(&st.backend, e)
+        }
+    }
+}
+
+// ---------------------------------------------------------------- /v1 passthrough
+
+/// Anything under /v1 goes to llama.cpp untouched (it already speaks OpenAI).
+/// In debug builds, `/v1/models` and `/v1/responses` traffic is saved under `debug_captures/`.
+pub async fn passthrough(State(st): St, req: Request) -> Response {
+    let method = req.method().clone();
+    let path = req.uri().path_and_query().map(|p| p.as_str()).unwrap_or("/").to_string();
+    let url = format!("{}{}", st.backend, path);
+
+    #[cfg(debug_assertions)]
+    let capture_id = (st.debug_captures && debug_capture::should_capture(&path)).then(debug_capture::next_id);
+
+    let mut out = st.client.request(method.clone(), url);
+    for name in [header::CONTENT_TYPE, header::ACCEPT, header::AUTHORIZATION] {
+        if let Some(v) = req.headers().get(&name) {
+            out = out.header(name, v);
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    let body = if let Some(id) = capture_id {
+        let headers = debug_capture::dump_headers(req.headers());
+        let bytes = match axum::body::to_bytes(req.into_body(), 64 * 1024 * 1024).await {
+            Ok(b) => b,
+            Err(e) => return error(StatusCode::BAD_REQUEST, format!("failed to read body: {e}")),
+        };
+        debug_capture::save_req(id, method.as_str(), &path, &headers, &bytes);
+        reqwest::Body::from(bytes)
+    } else {
+        reqwest::Body::wrap_stream(req.into_body().into_data_stream())
+    };
+    #[cfg(not(debug_assertions))]
+    let body = reqwest::Body::wrap_stream(req.into_body().into_data_stream());
+
+    match out.body(body).send().await {
+        Ok(resp) => {
+            let status = resp.status();
+            let mut b = Response::builder().status(status);
+            if let Some(ct) = resp.headers().get(header::CONTENT_TYPE) {
+                b = b.header(header::CONTENT_TYPE, ct);
+            }
+            #[cfg(debug_assertions)]
+            if let Some(id) = capture_id {
+                let headers = debug_capture::dump_headers(resp.headers());
+                let resp_path = debug_capture::save_resp_meta(id, method.as_str(), &path, status, &headers);
+                let mut stream = resp.bytes_stream();
+                let tapped = async_stream::stream! {
+                    let mut buf: Vec<u8> = Vec::new();
+                    while let Some(item) = stream.next().await {
+                        if let Ok(ref chunk) = item {
+                            buf.extend_from_slice(chunk);
+                        }
+                        yield item;
+                    }
+                    debug_capture::save_resp_body(&resp_path, &buf);
+                };
+                return b.body(Body::from_stream(tapped)).unwrap();
+            }
             b.body(Body::from_stream(resp.bytes_stream())).unwrap()
         }
-        Err(e) => unreachable(&st.backend, e),
+        Err(e) => {
+            console::finish_turn();
+            unreachable(&st.backend, e)
+        }
+    }
+}
+
+#[cfg(debug_assertions)]
+mod debug_capture {
+    use super::*;
+    use axum::http::HeaderMap;
+    use std::path::{Path, PathBuf};
+
+    static COUNTER: AtomicUsize = AtomicUsize::new(1);
+
+    pub fn should_capture(path: &str) -> bool {
+        let base = path.split('?').next().unwrap_or(path);
+        matches!(base, "/v1/models" | "/v1/responses")
+    }
+
+    pub fn next_id() -> usize {
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    }
+
+    pub fn capture_dir() -> PathBuf {
+        std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(PathBuf::from))
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("debug_captures")
+    }
+
+    fn slug(path: &str) -> String {
+        path.split('?')
+            .next()
+            .unwrap_or(path)
+            .trim_matches('/')
+            .replace('/', "_")
+    }
+
+    pub fn dump_headers(headers: &HeaderMap) -> serde_json::Map<String, Value> {
+        let mut map = serde_json::Map::new();
+        for (k, v) in headers {
+            let key = k.as_str().to_string();
+            let val = if key.eq_ignore_ascii_case("authorization") {
+                "<redacted>".to_string()
+            } else {
+                v.to_str().unwrap_or("<non-utf8>").to_string()
+            };
+            map.insert(key, Value::String(val));
+        }
+        map
+    }
+
+    fn format_body(bytes: &[u8]) -> String {
+        if let Ok(v) = serde_json::from_slice::<Value>(bytes) {
+            serde_json::to_string_pretty(&v).unwrap_or_else(|_| String::from_utf8_lossy(bytes).into_owned())
+        } else {
+            String::from_utf8_lossy(bytes).into_owned()
+        }
+    }
+
+    pub fn write_file(dir: &Path, name: &str, contents: &str) -> Option<PathBuf> {
+        if let Err(e) = std::fs::create_dir_all(dir) {
+            eprintln!("  [debug] could not create {}: {e}", dir.display());
+            return None;
+        }
+        let path = dir.join(name);
+        match std::fs::write(&path, contents) {
+            Ok(()) => Some(path),
+            Err(e) => {
+                eprintln!("  [debug] could not write {}: {e}", path.display());
+                None
+            }
+        }
+    }
+
+    pub fn save_req(id: usize, method: &str, path: &str, headers: &serde_json::Map<String, Value>, body: &[u8]) {
+        let dir = capture_dir();
+        let name = format!("{id:03}_{method}_{}_req.json", slug(path));
+        let payload = json!({
+            "method": method,
+            "path": path,
+            "headers": headers,
+            "body": serde_json::from_slice::<Value>(body).unwrap_or_else(|_| Value::String(String::from_utf8_lossy(body).into_owned())),
+        });
+        if let Some(p) = write_file(&dir, &name, &serde_json::to_string_pretty(&payload).unwrap_or_default()) {
+            println!("  [debug] saved {}", p.display());
+        }
+    }
+
+    pub fn save_resp_meta(
+        id: usize,
+        method: &str,
+        path: &str,
+        status: StatusCode,
+        headers: &serde_json::Map<String, Value>,
+    ) -> PathBuf {
+        let dir = capture_dir();
+        let base = format!("{id:03}_{method}_{}_resp_{}", slug(path), status.as_u16());
+        let meta = json!({
+            "status": status.as_u16(),
+            "headers": headers,
+        });
+        let _ = write_file(&dir, &format!("{base}.meta.json"), &serde_json::to_string_pretty(&meta).unwrap_or_default());
+        dir.join(format!("{base}.body.txt"))
+    }
+
+    pub fn save_resp_body(path: &Path, body: &[u8]) {
+        let formatted = format_body(body);
+        match std::fs::write(path, formatted) {
+            Ok(()) => println!("  [debug] saved {}", path.display()),
+            Err(e) => eprintln!("  [debug] could not write {}: {e}", path.display()),
+        }
     }
 }
 
@@ -389,7 +740,7 @@ fn unreachable(backend: &str, e: reqwest::Error) -> Response {
 }
 
 fn log_model(what: &str, model: &str, stream: bool) {
-    println!("  {what} with {model}{}", if stream { " (streaming)" } else { "" });
+    console::log_line(format!("  {what} with {model}{}", if stream { " (streaming)" } else { "" }));
 }
 
 fn now() -> String {

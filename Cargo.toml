@@ -12,6 +12,7 @@ path = "src/main.rs"
 [dependencies]
 async-stream = "0.3.6"
 axum = "0.8.9"
+crossterm = "0.28.1"
 futures-util = "0.3.34"
 humantime = "2.4.0"
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "stream"] }

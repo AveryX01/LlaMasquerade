@@ -1,5 +1,8 @@
+mod console;
 mod convert;
 mod handlers;
+mod prompts;
+mod responses;
 mod settings;
 
 use std::sync::Arc;
@@ -14,6 +17,9 @@ use axum::routing::{any, get, post};
 pub struct AppState {
     pub client: reqwest::Client,
     pub backend: String,
+    pub system_override: Option<String>,
+    #[cfg(debug_assertions)]
+    pub debug_captures: bool,
 }
 
 #[tokio::main]
@@ -21,10 +27,20 @@ async fn main() {
     print!("\x1b]0;LlaMasquerade\x07"); // console window title
 
     let settings = settings::load();
+    console::init(settings.show_reasoning);
+
+    let found_prompts = prompts::discover();
+    let picked_prompt = prompts::pick_interactive(&found_prompts);
+    let system_prompt_name = picked_prompt.as_ref().map(|p| p.name.clone());
+    let system_override = picked_prompt.map(|p| p.text);
+
     let state = Arc::new(AppState {
         // No overall timeout: long generations are normal.
         client: reqwest::Client::new(),
         backend: settings.backend.clone(),
+        system_override,
+        #[cfg(debug_assertions)]
+        debug_captures: settings.debug_captures,
     });
 
     let app = Router::new()
@@ -35,6 +51,8 @@ async fn main() {
         .route("/api/show", post(handlers::show))
         .route("/api/chat", post(handlers::chat))
         .route("/api/generate", post(handlers::generate))
+        .route("/v1/models", get(handlers::v1_models))
+        .route("/v1/responses", post(handlers::responses))
         .route("/v1/{*rest}", any(handlers::passthrough))
         .fallback(handlers::not_found)
         .layer(DefaultBodyLimit::max(256 * 1024 * 1024)) // big base64 images
@@ -53,12 +71,18 @@ async fn main() {
     println!();
     println!("Started LlaMasquerade proxy server");
     println!("Listening for Ollama requests on {}", settings.ollama_url);
+    println!("Show Reasoning: {}", settings.show_reasoning);
+    if let Some(ref name) = system_prompt_name {
+        println!("System Prompt Override: {name}");
+    }
     check_backend(&state).await;
     println!("Press Ctrl+C to stop.");
-    println!();
+    println!("-----------------");
+    console::start_mouse_listener();
 
     tokio::spawn(async {
         if tokio::signal::ctrl_c().await.is_ok() {
+            console::shutdown();
             println!("\nProxy stopped.");
             std::process::exit(0);
         }
@@ -105,10 +129,10 @@ async fn log_requests(req: Request, next: Next) -> Response {
     let path = req.uri().path().to_string();
     let start = Instant::now();
     let resp = next.run(req).await;
-    println!(
+    console::log_line(format!(
         "{method} {path} -> {} ({} ms)",
         resp.status().as_u16(),
         start.elapsed().as_millis()
-    );
+    ));
     resp
 }

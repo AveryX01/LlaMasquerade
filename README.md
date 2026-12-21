@@ -24,6 +24,9 @@ This lets any plugin that asks for Ollama to use models served by llama.cpp's `l
 - **Generate:** `/api/generate` uses the model's chat template (like Ollama). With `raw: true` it does plain text completion.
 - **Fill-in-the-middle:** `/api/generate` with a `suffix` goes to llama.cpp's `/infill`. This only works with FIM-trained models (Qwen2.5-Coder, Seed-Coder and similar).
 - **OpenAI passthrough:** anything under `/v1/` goes to llama.cpp untouched.
+- **Codex Desktop compatibility:** `GET /v1/models?client_version=...` (and requests identifying as Codex) returns Codex's catalog format so local models appear in the picker; `POST /v1/responses` flattens `additional_tools`, `type: "namespace"`, and `type: "custom"` tools into flat function tools for llama.cpp and maps tool calls back on the response. Normal Ollama and OpenAI clients are unaffected.
+- **System prompt overrides:** drop any `Masquerade_System_<Name>.txt` files next to the exe to pick one with ↑/↓ arrow keys on startup.
+- **Live reasoning & tool panel (optional):** enable `Show Reasoning:[true]` in `proxy_settings.txt` to keep thinking traces and active tool names visible at the bottom of the console, double-click a header to fold/unfold it, or click `[ Clear Chat ]` (or press `c`) to clear.
 - **One log line per request**, so you can see exactly what a client calls.
 
 Not supported: pulling, deleting or creating models, embeddings, and Ollama's per-request `num_ctx` / `keep_alive` (llama.cpp's own settings decide those).
@@ -54,10 +57,14 @@ On first run the proxy creates `proxy_settings.txt` next to the exe (if it can't
 ```
 Default Ollama Address:[http://localhost:11434]
 Output Port:[http://127.0.0.1:2950]
+Show Reasoning:[false]
+Debug Captures:[false]
 ```
 
 - **Default Ollama Address:** where apps look for Ollama. Use `http://0.0.0.0:11434` to allow other devices on your network. There's no password, so only do that on a trusted network.
 - **Output Port:** the llama.cpp server that answers the requests. A full URL, `host:port`, or just a port number.
+- **Show Reasoning:** shows persistent reasoning blocks and active tool names at the bottom of the console. While enabled, mouse capture is active so you can double-click headers to fold/unfold and click `[ Clear Chat ]` (hold `Shift` to select text normally).
+- **Debug Captures:** saves raw `/v1/models` and `/v1/responses` traffic into `debug_captures/` next to the exe (debug builds only).
 
 Edit the values inside `[ ]` and restart the proxy. Delete the file to get the defaults back.
 
@@ -84,9 +91,12 @@ cargo build --release      # target\release\LlaMasquerade.exe
 
 | File | Role |
 |---|---|
-| `src/main.rs` | Startup (settings, bind, llama.cpp check), routes, request logging, Ctrl+C. |
-| `src/settings.rs` | `proxy_settings.txt` next to the exe: creates it with defaults, parses `Name:[value]` lines, normalizes addresses. |
-| `src/handlers.rs` | One handler per Ollama endpoint, the `/v1/*` passthrough, and the code that renders Ollama responses (NDJSON stream or one object). |
+| `src/main.rs` | Startup (settings, prompt picker, bind, llama.cpp check), routes, request logging, Ctrl+C. |
+| `src/settings.rs` | `proxy_settings.txt` next to the exe: creates it with defaults, parses `Name:[value]` lines, normalizes addresses and booleans. |
+| `src/handlers.rs` | One handler per Ollama endpoint, Codex-aware `/v1/models` and `/v1/responses`, the `/v1/*` passthrough, and Ollama response rendering. |
+| `src/responses.rs` | Codex Desktop compatibility: `/v1/models` catalog translation, `/v1/responses` tool flattening/restoration, and SSE event observation for the live panel. |
+| `src/prompts.rs` | Discovers `Masquerade_System_*.txt` files next to the exe, runs the ↑/↓ startup picker, and replaces system/developer messages when selected. |
+| `src/console.rs` | `crossterm` console UI: scrolling API log on top, persistent foldable reasoning/tool blocks and `[ Clear Chat ]` button at the bottom. |
 | `src/convert.rs` | Translation: Ollama request bodies to llama.cpp ones, and llama.cpp's SSE stream to a stream of `Event`s. |
 | `src/icon.rs` | The 🎭 icon (gold smiling mask in front of a purple frowning one), drawn in code. Only used by `build.rs`. |
 | `build.rs` | Embeds the icon in the Windows exe (needs the Windows SDK's `rc.exe`). |

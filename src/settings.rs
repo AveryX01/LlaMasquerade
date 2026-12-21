@@ -9,9 +9,13 @@ const FILE_NAME: &str = "proxy_settings.txt";
 
 const KEY_OLLAMA: &str = "Default Ollama Address";
 const KEY_BACKEND: &str = "Output Port";
+const KEY_SHOW_REASONING: &str = "Show Reasoning";
+const KEY_DEBUG_CAPTURES: &str = "Debug Captures";
 
 const DEFAULT_OLLAMA: &str = "http://localhost:11434";
 const DEFAULT_BACKEND: &str = "http://127.0.0.1:2950";
+const DEFAULT_SHOW_REASONING: bool = false;
+const DEFAULT_DEBUG_CAPTURES: bool = false;
 
 const TEMPLATE: &str = "\
 // LlaMasquerade settings. Edit the values inside [ ], then restart the proxy.
@@ -23,6 +27,13 @@ Default Ollama Address:[http://localhost:11434]
 
 // The llama.cpp server (llama serve / llama-server) that actually answers the requests.
 Output Port:[http://127.0.0.1:2950]
+
+// Show live reasoning traces from the model in the bottom area of the console.
+// When enabled, double-click a reasoning header to fold/unfold it, or click Clear Chat.
+Show Reasoning:[false]
+
+// Save raw /v1/models and /v1/responses payloads into debug_captures/ (debug builds only).
+Debug Captures:[false]
 ";
 
 pub struct Settings {
@@ -32,12 +43,19 @@ pub struct Settings {
     pub bind_addr: String,
     /// llama.cpp base URL, no trailing slash.
     pub backend: String,
+    /// Whether to display live reasoning deltas in the console.
+    pub show_reasoning: bool,
+    /// Whether to write raw request/response debug captures.
+    #[cfg_attr(not(debug_assertions), allow(dead_code))]
+    pub debug_captures: bool,
 }
 
 pub fn load() -> Settings {
     let path = settings_path();
     let mut ollama = DEFAULT_OLLAMA.to_string();
     let mut backend = DEFAULT_BACKEND.to_string();
+    let mut show_reasoning = DEFAULT_SHOW_REASONING;
+    let mut debug_captures = DEFAULT_DEBUG_CAPTURES;
 
     match std::fs::read_to_string(&path) {
         Ok(text) => {
@@ -46,6 +64,10 @@ pub fn load() -> Settings {
                     ollama = value;
                 } else if key.eq_ignore_ascii_case(KEY_BACKEND) {
                     backend = value;
+                } else if key.eq_ignore_ascii_case(KEY_SHOW_REASONING) {
+                    show_reasoning = parse_bool(&value).unwrap_or(DEFAULT_SHOW_REASONING);
+                } else if key.eq_ignore_ascii_case(KEY_DEBUG_CAPTURES) {
+                    debug_captures = parse_bool(&value).unwrap_or(DEFAULT_DEBUG_CAPTURES);
                 } else {
                     println!("Ignoring unknown setting \"{key}\" in {FILE_NAME}");
                 }
@@ -69,6 +91,16 @@ pub fn load() -> Settings {
         bind_addr: to_bind_addr(&ollama),
         ollama_url: ollama,
         backend: to_backend_url(&backend),
+        show_reasoning,
+        debug_captures,
+    }
+}
+
+fn parse_bool(value: &str) -> Option<bool> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" | "on" => Some(true),
+        "false" | "0" | "no" | "off" => Some(false),
+        _ => None,
     }
 }
 
@@ -152,6 +184,8 @@ mod tests {
             vec![
                 (KEY_OLLAMA.to_string(), DEFAULT_OLLAMA.to_string()),
                 (KEY_BACKEND.to_string(), DEFAULT_BACKEND.to_string()),
+                (KEY_SHOW_REASONING.to_string(), "false".to_string()),
+                (KEY_DEBUG_CAPTURES.to_string(), "false".to_string()),
             ]
         );
     }
