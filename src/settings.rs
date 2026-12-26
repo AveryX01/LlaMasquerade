@@ -26,6 +26,8 @@ const TEMPLATE: &str = "\
 Default Ollama Address:[http://localhost:11434]
 
 // The llama.cpp server (llama serve / llama-server) that actually answers the requests.
+// Add more Output Port lines to be asked which one to use at startup. Text after the ] is shown as its name:
+//   Output Port:[http://127.0.0.1:8080] Other server
 Output Port:[http://127.0.0.1:2950]
 
 // Show live reasoning traces from the model in the bottom area of the console.
@@ -36,13 +38,21 @@ Show Reasoning:[false]
 Debug Captures:[false]
 ";
 
+#[derive(Debug, PartialEq)]
+pub struct Backend {
+    /// Base URL, no trailing slash.
+    pub url: String,
+    /// Optional text after the `]`, shown in the startup picker.
+    pub name: String,
+}
+
 pub struct Settings {
     /// As written in the file, for display.
     pub ollama_url: String,
     /// `host:port` to bind.
     pub bind_addr: String,
-    /// llama.cpp base URL, no trailing slash.
-    pub backend: String,
+    /// One per `Output Port` line, never empty. More than one means: ask at startup.
+    pub backends: Vec<Backend>,
     /// Whether to display live reasoning deltas in the console.
     pub show_reasoning: bool,
     /// Whether to write raw request/response debug captures.
@@ -53,17 +63,18 @@ pub struct Settings {
 pub fn load() -> Settings {
     let path = settings_path();
     let mut ollama = DEFAULT_OLLAMA.to_string();
-    let mut backend = DEFAULT_BACKEND.to_string();
+    let mut backends = Vec::new();
     let mut show_reasoning = DEFAULT_SHOW_REASONING;
     let mut debug_captures = DEFAULT_DEBUG_CAPTURES;
 
     match std::fs::read_to_string(&path) {
         Ok(text) => {
-            for (key, value) in text.lines().filter_map(parse_line) {
+            for line in text.lines() {
+                let Some((key, value)) = parse_line(line) else { continue };
                 if key.eq_ignore_ascii_case(KEY_OLLAMA) {
                     ollama = value;
                 } else if key.eq_ignore_ascii_case(KEY_BACKEND) {
-                    backend = value;
+                    backends.push(Backend { url: to_backend_url(&value), name: trailing_name(line) });
                 } else if key.eq_ignore_ascii_case(KEY_SHOW_REASONING) {
                     show_reasoning = parse_bool(&value).unwrap_or(DEFAULT_SHOW_REASONING);
                 } else if key.eq_ignore_ascii_case(KEY_DEBUG_CAPTURES) {
@@ -87,10 +98,14 @@ pub fn load() -> Settings {
         ),
     }
 
+    if backends.is_empty() {
+        backends.push(Backend { url: DEFAULT_BACKEND.to_string(), name: String::new() });
+    }
+
     Settings {
         bind_addr: to_bind_addr(&ollama),
         ollama_url: ollama,
-        backend: to_backend_url(&backend),
+        backends,
         show_reasoning,
         debug_captures,
     }
@@ -126,6 +141,12 @@ fn parse_line(line: &str) -> Option<(String, String)> {
     };
     let value = value.trim();
     (!value.is_empty()).then(|| (key.trim().to_string(), value.to_string()))
+}
+
+/// The text after the closing `]`: `Output Port:[7410] // Strata` -> `Strata`.
+fn trailing_name(line: &str) -> String {
+    let rest = line.rsplit_once(']').map_or("", |(_, r)| r);
+    rest.trim().trim_start_matches('/').trim().to_string()
 }
 
 /// `http://localhost:11434/` -> `127.0.0.1:11434`.
@@ -164,6 +185,15 @@ mod tests {
         assert_eq!(parse_line("Output Port:http://127.0.0.1:2950 // comment"), kv("Output Port", "http://127.0.0.1:2950"));
         assert_eq!(parse_line("// Output Port:[x]"), None);
         assert_eq!(parse_line("Output Port:[]"), None);
+    }
+
+    #[test]
+    fn output_port_names() {
+        assert_eq!(trailing_name("Output Port:[7410] Strata"), "Strata");
+        assert_eq!(trailing_name("Output Port:[7410] // Strata"), "Strata");
+        assert_eq!(trailing_name("Output Port:[7410]"), "");
+        assert_eq!(trailing_name("Output Port:7410"), "");
+        assert_eq!(parse_line("Output Port:[7410] Strata"), Some(("Output Port".into(), "7410".into())));
     }
 
     #[test]

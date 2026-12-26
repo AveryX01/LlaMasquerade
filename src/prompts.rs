@@ -91,7 +91,8 @@ pub fn pick_interactive(found: &[(String, PathBuf)]) -> Option<PromptOverride> {
     }
 }
 
-fn run_picker(items: &[String]) -> io::Result<usize> {
+/// Arrow-key menu. Returns the chosen index; Esc picks the first item.
+pub fn run_picker(items: &[String]) -> io::Result<usize> {
     let mut stdout = io::stdout();
     terminal::enable_raw_mode()?;
     let res = (|| -> io::Result<usize> {

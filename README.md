@@ -40,7 +40,7 @@ Settings loaded from ...\proxy_settings.txt
 
 Started LlaMasquerade proxy server
 Listening for Ollama requests on http://localhost:11434
-LLama.cpp server found on http://127.0.0.1:2950 (5 models)
+Server found on http://127.0.0.1:2950 (5 models)
 Press Ctrl+C to stop.
 
 GET /api/tags -> 200 (7 ms)
@@ -62,11 +62,17 @@ Debug Captures:[false]
 ```
 
 - **Default Ollama Address:** where apps look for Ollama. Use `http://0.0.0.0:11434` to allow other devices on your network. There's no password, so only do that on a trusted network.
-- **Output Port:** the llama.cpp server that answers the requests. A full URL, `host:port`, or just a port number.
+- **Output Port:** the llama.cpp server that answers the requests. A full URL, `host:port`, or just a port number. Add more `Output Port` lines to pick one with ↑/↓ at startup; text after the `]` is shown as its name:
+
+  ```
+  Output Port:[http://127.0.0.1:2950] llama.cpp
+  Output Port:[http://127.0.0.1:7410] Strata
+  ```
+
 - **Show Reasoning:** shows persistent reasoning blocks and active tool names at the bottom of the console. While enabled, mouse capture is active so you can double-click headers to fold/unfold and click `[ Clear Chat ]` (hold `Shift` to select text normally).
 - **Debug Captures:** saves raw `/v1/models` and `/v1/responses` traffic into `debug_captures/` next to the exe (debug builds only).
 
-Edit the values inside `[ ]` and restart the proxy. Delete the file to get the defaults back.
+Edit the values inside `[ ]` and restart the proxy. Lines starting with `//` or `#` are ignored. Delete the file to get the defaults back.
 
 ### Other backends
 

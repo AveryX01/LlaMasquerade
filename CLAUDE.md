@@ -1,6 +1,6 @@
 # LlaMasquerade: notes for Claude
 
-A personal, minimal Rust (axum + reqwest) proxy that speaks the Ollama API and forwards to the user's llama.cpp router (`llama serve` on `127.0.0.1:2950`, started by `..\LocalLlama\llamastart.bat`). Code layout and design decisions are in the **Architecture** section of `README.md`; read that rather than re-deriving them.
+A personal, minimal Rust (axum + reqwest) proxy that speaks the Ollama API and forwards to the user's llama.cpp router (`llama serve` on `127.0.0.1:2950`, started by `..\LocalLlama\Launchers\llamastart.bat`). Code layout and design decisions are in the **Architecture** section of `README.md`; read that rather than re-deriving them.
 
 Keep project notes and preferences in this file, not in Claude's per-user memory folder.
 

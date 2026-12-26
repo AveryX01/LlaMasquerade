@@ -29,6 +29,8 @@ async fn main() {
     let settings = settings::load();
     console::init(settings.show_reasoning);
 
+    let backend = pick_backend(&settings.backends);
+
     let found_prompts = prompts::discover();
     let picked_prompt = prompts::pick_interactive(&found_prompts);
     let system_prompt_name = picked_prompt.as_ref().map(|p| p.name.clone());
@@ -37,7 +39,7 @@ async fn main() {
     let state = Arc::new(AppState {
         // No overall timeout: long generations are normal.
         client: reqwest::Client::new(),
-        backend: settings.backend.clone(),
+        backend,
         system_override,
         #[cfg(debug_assertions)]
         debug_captures: settings.debug_captures,
@@ -94,6 +96,26 @@ async fn main() {
     }
 }
 
+/// Asks which server to use when the settings list more than one `Output Port`.
+fn pick_backend(backends: &[settings::Backend]) -> String {
+    if backends.len() == 1 {
+        return backends[0].url.clone();
+    }
+    let labels: Vec<String> = backends
+        .iter()
+        .map(|b| if b.name.is_empty() { b.url.clone() } else { format!("{} ({})", b.name, b.url) })
+        .collect();
+
+    println!();
+    println!("Multiple Output Ports found, which one do you want to proxy?");
+    println!("(Use ↑/↓ arrow keys and Enter to select, Esc for the first)");
+    println!();
+
+    let selected = prompts::run_picker(&labels).unwrap_or(0);
+    println!("Using {}", labels[selected]);
+    backends[selected].url.clone()
+}
+
 /// Tells the user whether llama.cpp is up. Not fatal: requests work as soon as it starts.
 async fn check_backend(state: &AppState) {
     let url = format!("{}/v1/models", state.backend);
@@ -106,11 +128,11 @@ async fn check_backend(state: &AppState) {
                 .ok()
                 .and_then(|v| v["data"].as_array().map(Vec::len))
                 .unwrap_or(0);
-            println!("LLama.cpp server found on {} ({count} models)", state.backend);
+            println!("Server found on {} ({count} models)", state.backend);
         }
-        Ok(r) => println!("Something answered on {} but not like llama.cpp (HTTP {})", state.backend, r.status()),
+        Ok(r) => println!("Something answered on {} but not like a model server (HTTP {})", state.backend, r.status()),
         Err(_) => {
-            println!("LLama.cpp server NOT found on {}", state.backend);
+            println!("Server NOT found on {}", state.backend);
             println!("  Start it whenever; requests will work as soon as it's up.");
         }
     }
