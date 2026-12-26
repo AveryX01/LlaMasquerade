@@ -1,408 +1,511 @@
-//! Lightweight `crossterm` console UI: scrolling API log on top, persistent
-//! bottom panel for active tool calls, foldable reasoning blocks, and a
-//! clickable `[ Clear Chat ]` button.
+//! Console output. Two modes:
+//!
+//! - **Plain** (default): ordinary scrolling log lines.
+//! - **Panel** (`Show Reasoning`): full-screen `crossterm` UI on the alternate
+//!   screen. API log on top, scrollable reasoning below it, and a fixed bottom
+//!   row with `[ Clear Chat ]` and the context bar.
+//!
+//! In panel mode one thread owns the screen: it handles input and redraws at
+//! most every [`FRAME`]. Everything else only changes the state and sets
+//! `dirty`, so a fast model never waits for the terminal. Every frame places
+//! every row itself, which is what keeps click positions exact.
 
+use std::collections::VecDeque;
 use std::io::{self, Write};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
-use crossterm::cursor::{self, MoveUp};
-use crossterm::event::{self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyModifiers, MouseButton, MouseEventKind};
-use crossterm::execute;
-use crossterm::queue;
+use crossterm::cursor::{Hide, MoveTo, Show};
+use crossterm::event::{
+    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton,
+    MouseEventKind,
+};
 use crossterm::style::{Attribute, Color, ResetColor, SetAttribute, SetForegroundColor};
-use crossterm::terminal::{self, Clear, ClearType};
+use crossterm::terminal::{
+    self, BeginSynchronizedUpdate, Clear, ClearType, DisableLineWrap, EnableLineWrap, EndSynchronizedUpdate,
+    EnterAlternateScreen, LeaveAlternateScreen,
+};
+use crossterm::{execute, queue};
 
 const MAX_BLOCKS: usize = 20;
-const MAX_LINES_PER_BLOCK: usize = 6;
-const DOUBLE_CLICK_MS: u64 = 450;
+const MAX_LOG_LINES: usize = 1000;
+const FRAME: Duration = Duration::from_millis(33);
+const DOUBLE_CLICK: Duration = Duration::from_millis(450);
+const WHEEL_LINES: isize = 3;
 const CLEAR_BTN_LABEL: &str = "[ Clear Chat ]";
+const CLEAR_BTN_COL: usize = 2;
+const BAR_CELLS: usize = 20;
 
 struct ReasoningBlock {
     id: usize,
     text: String,
     tools: Vec<String>,
     collapsed: bool,
+    /// `text` wrapped to a width, rebuilt when either changes.
+    wrapped: Option<(usize, Vec<String>)>,
 }
 
+/// Scroll position of one area. `top: None` follows the newest line.
+#[derive(Default)]
+struct Scroll {
+    top: Option<usize>,
+    /// Largest useful `top`, from the last frame.
+    max: usize,
+}
+
+impl Scroll {
+    /// First line to show, given the current sizes.
+    fn start(&mut self, total: usize, height: usize) -> usize {
+        self.max = total.saturating_sub(height);
+        if self.top.is_some_and(|t| t >= self.max) {
+            self.top = None;
+        }
+        self.top.unwrap_or(self.max)
+    }
+
+    fn by(&mut self, lines: isize) {
+        let new = self.top.unwrap_or(self.max).saturating_add_signed(lines);
+        self.top = (new < self.max).then_some(new);
+    }
+}
+
+#[derive(Default)]
 struct ConsoleState {
     show_reasoning: bool,
-    mouse_active: bool,
-    next_block_id: usize,
+    /// Panel mode is on screen.
+    ui: bool,
+    dirty: bool,
+    log: VecDeque<String>,
+    /// How many of `log`'s first lines were already printed before the panel opened.
+    log_printed: usize,
     blocks: Vec<ReasoningBlock>,
-    turn_active: bool,
+    last_block_id: usize,
     current_block_open: bool,
-    panel_lines: u16,
-    /// Terminal row (from top of screen, 0-based) for each block header.
-    header_rows: Vec<(u16, usize)>,
-    /// `(row, col_start, col_end_inclusive)` for `[ Clear Chat ]`.
-    clear_btn_rect: Option<(u16, u16, u16)>,
-    last_click: Option<(Instant, u16, u16)>,
+    /// Tokens in the last request: prompt plus reply.
+    context_used: Option<u64>,
+    context_max: Option<u64>,
+    log_scroll: Scroll,
+    pane_scroll: Scroll,
+    // Where things are on screen, from the last frame.
+    /// First row of the reasoning pane (its separator); `None` if there is none.
+    pane_row: Option<usize>,
+    header_rows: Vec<(usize, usize)>,
+    clear_btn_row: Option<usize>,
+    last_click: Option<(Instant, usize)>,
+}
+
+/// A colored piece of a row.
+#[derive(Clone)]
+struct Span(Color, bool, String);
+type Row = Vec<Span>;
+
+fn plain(color: Color, text: impl Into<String>) -> Row {
+    vec![Span(color, false, text.into())]
 }
 
 static STATE: OnceLock<Mutex<ConsoleState>> = OnceLock::new();
 
-fn state() -> &'static Mutex<ConsoleState> {
-    STATE.get_or_init(|| {
-        Mutex::new(ConsoleState {
-            show_reasoning: false,
-            mouse_active: false,
-            next_block_id: 1,
-            blocks: Vec::new(),
-            turn_active: false,
-            current_block_open: false,
-            panel_lines: 0,
-            header_rows: Vec::new(),
-            clear_btn_rect: None,
-            last_click: None,
-        })
-    })
+fn state() -> MutexGuard<'static, ConsoleState> {
+    STATE.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Initializes the console renderer with the `Show Reasoning` setting.
 pub fn init(show_reasoning: bool) {
-    if let Ok(mut s) = state().lock() {
-        s.show_reasoning = show_reasoning;
-    }
+    state().show_reasoning = show_reasoning;
 }
 
-/// Enables mouse capture + raw mode in a background thread so users can
-/// double-click reasoning headers to fold/unfold them and click `[ Clear Chat ]`.
-/// Only called when `Show Reasoning` is enabled.
-pub fn start_mouse_listener() {
-    let enabled = state().lock().map(|s| s.show_reasoning).unwrap_or(false);
-    if !enabled {
+/// Opens the panel if `Show Reasoning` is enabled. Falls back to plain mode if
+/// the terminal can't do it.
+pub fn start_panel() {
+    let mut s = state();
+    if !s.show_reasoning || terminal::enable_raw_mode().is_err() {
         return;
     }
-    if terminal::enable_raw_mode().is_err() {
-        return;
-    }
-    if execute!(io::stdout(), EnableMouseCapture).is_err() {
+    if execute!(io::stdout(), EnterAlternateScreen, EnableMouseCapture, DisableLineWrap, Hide).is_err() {
+        let _ = execute!(io::stdout(), Show, EnableLineWrap, DisableMouseCapture, LeaveAlternateScreen);
         let _ = terminal::disable_raw_mode();
         return;
     }
-    if let Ok(mut s) = state().lock() {
-        s.mouse_active = true;
-    }
+    s.ui = true;
+    s.dirty = true;
+    s.log_printed = s.log.len();
+    drop(s);
+    std::thread::spawn(ui_loop);
+}
 
-    std::thread::spawn(|| {
-        loop {
-            let Ok(ev) = event::read() else {
-                break;
-            };
-            match ev {
-                Event::Mouse(m) if matches!(m.kind, MouseEventKind::Down(MouseButton::Left)) => {
-                    handle_left_click(m.column, m.row);
-                }
-                Event::Key(k)
-                    if k.code == KeyCode::Char('c') && k.modifiers.contains(KeyModifiers::CONTROL) =>
-                {
-                    shutdown();
-                    print!("\r\nProxy stopped.\r\n");
-                    let _ = io::stdout().flush();
-                    std::process::exit(0);
-                }
-                Event::Key(k) if k.code == KeyCode::Char('c') && k.modifiers.is_empty() => {
-                    clear_chat();
-                }
-                _ => {}
+fn ui_loop() {
+    loop {
+        let mut pending = event::poll(FRAME).unwrap_or(false);
+        while pending {
+            let Ok(ev) = event::read() else { return };
+            if is_ctrl_c(&ev) {
+                shutdown();
+                println!("Proxy stopped.");
+                std::process::exit(0);
             }
+            state().handle(&ev);
+            pending = event::poll(Duration::ZERO).unwrap_or(false);
         }
-    });
-}
 
-/// Restores terminal mode cleanly before exiting.
-pub fn shutdown() {
-    let was_active = state()
-        .lock()
-        .map(|mut s| {
-            let was = s.mouse_active;
-            s.mouse_active = false;
-            was
-        })
-        .unwrap_or(false);
-    if was_active {
-        let _ = execute!(io::stdout(), DisableMouseCapture);
-        let _ = terminal::disable_raw_mode();
-    }
-}
-
-/// Prints a normal scrolling log line above the persistent bottom panel.
-pub fn log_line(msg: impl AsRef<str>) {
-    let mut out = io::stdout();
-    let Ok(mut s) = state().lock() else {
-        println!("{}", msg.as_ref());
-        return;
-    };
-    clear_panel(&mut out, &mut s);
-    let _ = write!(out, "{}\r\n", msg.as_ref());
-    draw_panel(&mut out, &mut s);
-    let _ = out.flush();
-}
-
-/// Starts a fresh generation turn (creates a new persistent block when needed).
-pub fn start_turn() {
-    let Ok(mut s) = state().lock() else {
-        return;
-    };
-    s.turn_active = true;
-    s.current_block_open = false;
-}
-
-/// Appends a streaming reasoning delta to the current turn's persistent block.
-pub fn append_reasoning(delta: &str) {
-    if delta.is_empty() {
-        return;
-    }
-    let mut out = io::stdout();
-    let Ok(mut s) = state().lock() else {
-        return;
-    };
-    if !s.show_reasoning {
-        return;
-    }
-    ensure_current_block(&mut s);
-    if let Some(block) = s.blocks.last_mut() {
-        block.text.push_str(delta);
-    }
-    redraw(&mut out, &mut s);
-}
-
-/// Records a tool call on the current turn's block (or transient status when
-/// reasoning display is off).
-pub fn set_tool(name: Option<&str>) {
-    let Some(name) = name else {
-        return;
-    };
-    let mut out = io::stdout();
-    let Ok(mut s) = state().lock() else {
-        return;
-    };
-    ensure_current_block(&mut s);
-    if let Some(block) = s.blocks.last_mut() {
-        if !block.tools.iter().any(|t| t == name) {
-            block.tools.push(name.to_string());
-        }
-    }
-    redraw(&mut out, &mut s);
-}
-
-/// Marks the active turn complete **without** erasing reasoning blocks.
-pub fn finish_turn() {
-    let mut out = io::stdout();
-    let Ok(mut s) = state().lock() else {
-        return;
-    };
-    s.turn_active = false;
-    s.current_block_open = false;
-    // If reasoning is off, only show active tool calls transiently.
-    if !s.show_reasoning {
-        s.blocks.clear();
-    }
-    redraw(&mut out, &mut s);
-}
-
-/// Clears all stored reasoning & tool blocks.
-pub fn clear_chat() {
-    let mut out = io::stdout();
-    let Ok(mut s) = state().lock() else {
-        return;
-    };
-    clear_panel(&mut out, &mut s);
-    s.blocks.clear();
-    s.header_rows.clear();
-    s.clear_btn_rect = None;
-    let _ = out.flush();
-}
-
-fn ensure_current_block(s: &mut ConsoleState) {
-    if !s.current_block_open {
-        let id = s.next_block_id;
-        s.next_block_id += 1;
-        s.blocks.push(ReasoningBlock {
-            id,
-            text: String::new(),
-            tools: Vec::new(),
-            collapsed: false,
-        });
-        s.current_block_open = true;
-        if s.blocks.len() > MAX_BLOCKS {
-            let extra = s.blocks.len() - MAX_BLOCKS;
-            s.blocks.drain(..extra);
-        }
-    }
-}
-
-fn handle_left_click(col: u16, row: u16) {
-    let mut out = io::stdout();
-    let Ok(mut s) = state().lock() else {
-        return;
-    };
-
-    // Single click on `[ Clear Chat ]` clears all blocks immediately.
-    if let Some((btn_row, c0, c1)) = s.clear_btn_rect {
-        if row == btn_row && col >= c0 && col <= c1 {
-            clear_panel(&mut out, &mut s);
-            s.blocks.clear();
-            s.header_rows.clear();
-            s.clear_btn_rect = None;
-            s.last_click = None;
-            let _ = out.flush();
+        let mut s = state();
+        if !s.ui {
             return;
         }
-    }
-
-    // Double-click on a block header folds / unfolds that reasoning block.
-    let now = Instant::now();
-    let is_double = s.last_click.is_some_and(|(t, _, last_row)| {
-        last_row == row && now.duration_since(t) <= Duration::from_millis(DOUBLE_CLICK_MS)
-    });
-    s.last_click = Some((now, col, row));
-
-    if is_double {
-        if let Some((_, block_id)) = s.header_rows.iter().find(|(r, _)| *r == row).copied() {
-            if let Some(block) = s.blocks.iter_mut().find(|b| b.id == block_id) {
-                block.collapsed = !block.collapsed;
-                s.last_click = None;
-                redraw(&mut out, &mut s);
-            }
+        if s.dirty {
+            s.dirty = false;
+            let (w, h) = terminal::size().unwrap_or((80, 24));
+            let rows = s.frame(w as usize, h as usize);
+            let _ = draw(&rows);
         }
     }
 }
 
-fn redraw(out: &mut io::Stdout, s: &mut ConsoleState) {
-    clear_panel(out, s);
-    draw_panel(out, s);
-    let _ = out.flush();
+fn is_ctrl_c(ev: &Event) -> bool {
+    matches!(ev, Event::Key(k) if k.code == KeyCode::Char('c') && k.modifiers.contains(KeyModifiers::CONTROL))
 }
 
-fn clear_panel(out: &mut io::Stdout, s: &mut ConsoleState) {
-    if s.panel_lines == 0 {
+/// Writes a whole frame at once. Rows are overwritten in place, so nothing flickers.
+fn draw(rows: &[Row]) -> io::Result<()> {
+    let mut buf: Vec<u8> = Vec::new();
+    queue!(buf, BeginSynchronizedUpdate)?;
+    for (y, row) in rows.iter().enumerate() {
+        queue!(buf, MoveTo(0, y as u16))?;
+        for Span(color, bold, text) in row {
+            queue!(buf, SetForegroundColor(*color))?;
+            if *bold {
+                queue!(buf, SetAttribute(Attribute::Bold))?;
+            }
+            buf.extend_from_slice(text.as_bytes());
+            queue!(buf, SetAttribute(Attribute::Reset), ResetColor)?;
+        }
+        queue!(buf, Clear(ClearType::UntilNewLine))?;
+    }
+    queue!(buf, EndSynchronizedUpdate)?;
+    let mut out = io::stdout().lock();
+    out.write_all(&buf)?;
+    out.flush()
+}
+
+/// Closes the panel and prints its log to the normal screen, so it isn't lost.
+pub fn shutdown() {
+    let mut s = state();
+    if !s.ui {
         return;
     }
-    for _ in 0..s.panel_lines {
-        let _ = queue!(out, MoveUp(1), Clear(ClearType::CurrentLine));
+    s.ui = false;
+    let _ = execute!(io::stdout(), Show, EnableLineWrap, DisableMouseCapture, LeaveAlternateScreen);
+    let _ = terminal::disable_raw_mode();
+    for line in s.log.iter().skip(s.log_printed) {
+        println!("{line}");
     }
-    s.panel_lines = 0;
-    s.header_rows.clear();
-    s.clear_btn_rect = None;
 }
 
-fn draw_panel(out: &mut io::Stdout, s: &mut ConsoleState) {
-    if s.blocks.is_empty() {
+/// One line in the log.
+pub fn log_line(msg: impl AsRef<str>) {
+    state().log(msg.as_ref());
+}
+
+/// Starts a fresh generation turn: its reasoning goes to a new block.
+pub fn start_turn() {
+    state().current_block_open = false;
+}
+
+/// Appends a streaming reasoning delta to the current turn's block.
+pub fn append_reasoning(delta: &str) {
+    let mut s = state();
+    if s.ui && !delta.is_empty() {
+        let block = s.current_block();
+        block.text.push_str(delta);
+        block.wrapped = None;
+        s.dirty = true;
+    }
+}
+
+/// Records a tool call on the current turn's block, or in the log in plain mode.
+pub fn set_tool(name: &str) {
+    let mut s = state();
+    if !s.ui {
+        s.log(&format!("  tool call: {name}"));
         return;
     }
-
-    let (term_w, term_h) = terminal::size().unwrap_or((80, 24));
-    let width = (term_w as usize).saturating_sub(2).max(20);
-    let mut lines: Vec<(Option<usize>, bool, Color, String)> = Vec::new();
-    // tuple: (header_block_id, is_clear_btn_row, color, text)
-
-    lines.push((None, false, Color::DarkGrey, "─".repeat(width.min(80))));
-
-    for block in &s.blocks {
-        let has_text = s.show_reasoning && !block.text.trim().is_empty();
-        let has_tools = !block.tools.is_empty();
-        if !has_text && !has_tools {
-            continue;
-        }
-
-        let arrow = if block.collapsed { "▶" } else { "▼" };
-        let preview = if block.collapsed && has_text {
-            let one_line = block.text.replace(['\r', '\n'], " ");
-            format!(" \"{}\"", truncate(one_line.trim(), width.saturating_sub(32)))
-        } else {
-            String::new()
-        };
-        let tool_tag = if has_tools {
-            format!(" [{}]", block.tools.join(", "))
-        } else {
-            String::new()
-        };
-        let header = truncate(
-            &format!("  {arrow} [thinking #{}]{tool_tag}{preview}", block.id),
-            width,
-        );
-        lines.push((Some(block.id), false, Color::DarkCyan, header));
-
-        if !block.collapsed && has_text {
-            for wrapped in wrap_tail(&block.text, width.saturating_sub(6), MAX_LINES_PER_BLOCK) {
-                lines.push((None, false, Color::Grey, format!("      {wrapped}")));
-            }
-        }
+    let block = s.current_block();
+    if !block.tools.iter().any(|t| t == name) {
+        block.tools.push(name.to_string());
     }
-
-    lines.push((None, true, Color::Red, format!("  {CLEAR_BTN_LABEL}")));
-
-    // Reserve at most 60% of the terminal height so the top API log stays visible.
-    let max_rows = ((term_h as usize) * 3 / 5).max(4);
-    let start = if lines.len() > max_rows {
-        lines.len() - max_rows
-    } else {
-        0
-    };
-    let visible = &lines[start..];
-
-    let cursor_row_start = cursor::position().map(|(_, r)| r).unwrap_or(0);
-    let mut drawn: u16 = 0;
-
-    for (header_id, is_clear_btn, color, text) in visible {
-        let _ = queue!(out, Clear(ClearType::CurrentLine), SetForegroundColor(*color));
-        if *is_clear_btn {
-            let _ = queue!(out, SetAttribute(Attribute::Bold));
-        }
-        let _ = write!(out, "{text}\r\n");
-        if *is_clear_btn {
-            let _ = queue!(out, SetAttribute(Attribute::Reset));
-        }
-        let _ = queue!(out, ResetColor);
-
-        let est_row = (cursor_row_start + drawn).min(term_h.saturating_sub(1));
-        if let Some(id) = header_id {
-            s.header_rows.push((est_row, *id));
-        }
-        if *is_clear_btn {
-            let c0 = 2u16;
-            let c1 = c0 + CLEAR_BTN_LABEL.chars().count() as u16 - 1;
-            s.clear_btn_rect = Some((est_row, c0, c1));
-        }
-        drawn += 1;
-    }
-
-    // If the terminal scrolled while printing, recompute absolute rows from current cursor.
-    if let Ok((_, end_row)) = cursor::position() {
-        let actual_start = end_row.saturating_sub(drawn);
-        if actual_start != cursor_row_start {
-            let delta = cursor_row_start.saturating_sub(actual_start);
-            for (r, _) in &mut s.header_rows {
-                *r = r.saturating_sub(delta);
-            }
-            if let Some((ref mut r, _, _)) = s.clear_btn_rect {
-                *r = r.saturating_sub(delta);
-            }
-        }
-    }
-
-    s.panel_lines = drawn;
+    s.dirty = true;
 }
 
-fn wrap_tail(text: &str, max_width: usize, max_lines: usize) -> Vec<String> {
+/// Marks the active turn complete. Its reasoning stays visible.
+pub fn finish_turn() {
+    state().current_block_open = false;
+}
+
+/// How big the model's context is, if the server says.
+pub fn set_context_max(max: Option<u64>) {
+    let mut s = state();
+    s.context_max = max;
+    s.dirty = true;
+}
+
+/// How much context the last request took up, prompt and reply together.
+pub fn set_context_used(tokens: u64) {
+    if tokens == 0 {
+        return;
+    }
+    let mut s = state();
+    s.context_used = Some(tokens);
+    s.dirty = true;
+    if !s.ui {
+        let text = context_text(tokens, s.context_max);
+        s.log(&format!("  context {text}"));
+    }
+}
+
+impl ConsoleState {
+    fn log(&mut self, msg: &str) {
+        if !self.ui {
+            println!("{msg}");
+        }
+        self.log.extend(msg.lines().map(clean));
+        while self.log.len() > MAX_LOG_LINES {
+            self.log.pop_front();
+            self.log_printed = self.log_printed.saturating_sub(1);
+        }
+        self.dirty = true;
+    }
+
+    fn current_block(&mut self) -> &mut ReasoningBlock {
+        if !self.current_block_open || self.blocks.is_empty() {
+            self.last_block_id += 1;
+            self.current_block_open = true;
+            if self.blocks.len() == MAX_BLOCKS {
+                self.blocks.remove(0);
+            }
+            self.blocks.push(ReasoningBlock {
+                id: self.last_block_id,
+                text: String::new(),
+                tools: Vec::new(),
+                collapsed: false,
+                wrapped: None,
+            });
+        }
+        self.blocks.last_mut().unwrap()
+    }
+
+    /// Removes all reasoning blocks. A reply still being written continues in a new one.
+    fn clear_chat(&mut self) {
+        self.blocks.clear();
+        self.current_block_open = false;
+        self.pane_scroll = Scroll::default();
+        self.last_click = None;
+        self.dirty = true;
+    }
+
+    fn handle(&mut self, ev: &Event) {
+        match ev {
+            Event::Mouse(m) => {
+                let (col, row) = (m.column as usize, m.row as usize);
+                match m.kind {
+                    MouseEventKind::Down(MouseButton::Left) => self.click(col, row),
+                    MouseEventKind::ScrollUp => self.wheel(row, -WHEEL_LINES),
+                    MouseEventKind::ScrollDown => self.wheel(row, WHEEL_LINES),
+                    _ => {}
+                }
+            }
+            Event::Key(k) if k.kind != KeyEventKind::Release => self.key(k),
+            Event::Resize(..) => self.dirty = true,
+            _ => {}
+        }
+    }
+
+    fn key(&mut self, k: &KeyEvent) {
+        match k.code {
+            KeyCode::Char('c') if k.modifiers.is_empty() => self.clear_chat(),
+            KeyCode::Up => self.pane_scroll.by(-1),
+            KeyCode::Down => self.pane_scroll.by(1),
+            KeyCode::PageUp => self.pane_scroll.by(-10),
+            KeyCode::PageDown => self.pane_scroll.by(10),
+            KeyCode::Home => self.pane_scroll.by(isize::MIN),
+            KeyCode::End => self.pane_scroll.top = None,
+            _ => return,
+        }
+        self.dirty = true;
+    }
+
+    /// Scrolls whichever area the mouse is over.
+    fn wheel(&mut self, row: usize, lines: isize) {
+        if self.pane_row.is_some_and(|r| row >= r) {
+            self.pane_scroll.by(lines);
+        } else {
+            self.log_scroll.by(lines);
+        }
+        self.dirty = true;
+    }
+
+    fn click(&mut self, col: usize, row: usize) {
+        let btn_cols = CLEAR_BTN_COL..CLEAR_BTN_COL + CLEAR_BTN_LABEL.len();
+        if self.clear_btn_row == Some(row) && btn_cols.contains(&col) {
+            self.clear_chat();
+            return;
+        }
+
+        // Double-click on a block header folds / unfolds it.
+        let now = Instant::now();
+        let double = self.last_click.is_some_and(|(t, r)| r == row && now.duration_since(t) <= DOUBLE_CLICK);
+        self.last_click = Some((now, row));
+        if !double {
+            return;
+        }
+        let Some(id) = self.header_rows.iter().find(|(r, _)| *r == row).map(|(_, id)| *id) else { return };
+        if let Some(block) = self.blocks.iter_mut().find(|b| b.id == id) {
+            block.collapsed = !block.collapsed;
+            self.last_click = None;
+            self.dirty = true;
+        }
+    }
+
+    /// Lays out the whole screen: exactly `height` rows. Remembers where the
+    /// clickable things ended up.
+    fn frame(&mut self, width: usize, height: usize) -> Vec<Row> {
+        let mut rows: Vec<Row> = Vec::with_capacity(height);
+        self.header_rows.clear();
+        self.pane_row = None;
+        self.clear_btn_row = None;
+        if height == 0 {
+            return rows;
+        }
+
+        let body = height - 1; // the bottom row is always the status row
+        let pane = self.pane_lines(width);
+        // The reasoning gets at most 60% of the height (plus its separator).
+        let pane_h = pane.len().min(body * 3 / 5);
+        let log_h = if pane_h > 0 { body - pane_h - 1 } else { body };
+
+        let log: Vec<String> = self.log.iter().flat_map(|l| wrap(l, width)).collect();
+        let start = self.log_scroll.start(log.len(), log_h);
+        rows.extend(log.into_iter().skip(start).take(log_h).map(|l| plain(Color::Reset, l)));
+        rows.resize(log_h, Row::new());
+
+        if pane_h > 0 {
+            let start = self.pane_scroll.start(pane.len(), pane_h);
+            self.pane_row = Some(rows.len());
+            let label = if self.pane_scroll.top.is_some() { "─ scrolled up, press End to follow " } else { "" };
+            let line = "─".repeat(width.saturating_sub(label.chars().count()));
+            rows.push(plain(Color::DarkGrey, format!("{label}{line}")));
+            for (header, row) in pane.into_iter().skip(start).take(pane_h) {
+                if let Some(id) = header {
+                    self.header_rows.push((rows.len(), id));
+                }
+                rows.push(row);
+            }
+        }
+
+        self.clear_btn_row = Some(rows.len());
+        rows.push(self.status_row(width));
+        rows
+    }
+
+    /// Every line of the reasoning pane; headers carry their block's id.
+    fn pane_lines(&mut self, width: usize) -> Vec<(Option<usize>, Row)> {
+        let mut lines = Vec::new();
+        for block in &mut self.blocks {
+            let has_text = !block.text.trim().is_empty();
+            if !has_text && block.tools.is_empty() {
+                continue;
+            }
+
+            let arrow = if block.collapsed { "▶" } else { "▼" };
+            let mut header = format!("  {arrow} [thinking #{}]", block.id);
+            if !block.tools.is_empty() {
+                header.push_str(&format!(" [{}]", block.tools.join(", ")));
+            }
+            if block.collapsed && has_text {
+                let preview: String = block.text.trim().chars().take(width).collect();
+                header.push_str(&format!(" \"{}\"", clean(&preview.replace('\n', " "))));
+            }
+            lines.push((Some(block.id), plain(Color::DarkCyan, truncate(&header, width))));
+
+            if !block.collapsed && has_text {
+                let text_width = width.saturating_sub(7).max(10);
+                if block.wrapped.as_ref().is_none_or(|(w, _)| *w != text_width) {
+                    let text = block.text.trim().lines().flat_map(|l| wrap(&clean(l), text_width)).collect();
+                    block.wrapped = Some((text_width, text));
+                }
+                let (_, text) = block.wrapped.as_ref().unwrap();
+                lines.extend(text.iter().map(|l| (None, plain(Color::Grey, format!("      {l}")))));
+            }
+        }
+        lines
+    }
+
+    /// `[ Clear Chat ]` on the left, the context bar on the right.
+    fn status_row(&self, width: usize) -> Row {
+        let mut row = vec![Span(Color::Red, true, format!("{}{CLEAR_BTN_LABEL}", " ".repeat(CLEAR_BTN_COL)))];
+        let Some(used) = self.context_used else { return row };
+        let left = CLEAR_BTN_COL + CLEAR_BTN_LABEL.len();
+
+        let text = context_text(used, self.context_max);
+        let mut right = vec![Span(Color::Grey, false, format!(" {text}"))];
+        let mut right_len = text.chars().count() + 1;
+        if let Some(max) = self.context_max.filter(|_| left + right_len + BAR_CELLS + 12 <= width) {
+            let share = (used as f64 / max as f64).min(1.0);
+            // Any use at all shows at least one cell.
+            let full = ((share * BAR_CELLS as f64).round() as usize).max(1);
+            let color = match share {
+                s if s >= 0.9 => Color::Red,
+                s if s >= 0.7 => Color::Yellow,
+                _ => Color::Green,
+            };
+            right.insert(0, Span(Color::DarkGrey, false, "░".repeat(BAR_CELLS - full)));
+            right.insert(0, Span(color, false, "█".repeat(full)));
+            right.insert(0, Span(Color::Grey, false, "context ".into()));
+            right_len += BAR_CELLS + 8;
+        }
+        if left + right_len + 2 <= width {
+            row.push(Span(Color::Reset, false, " ".repeat(width - left - right_len - 1)));
+            row.extend(right);
+        }
+        row
+    }
+}
+
+/// `24,801 / 131,072 (19%)`, or just the count if the maximum is unknown.
+fn context_text(used: u64, max: Option<u64>) -> String {
+    match max {
+        Some(max) => format!("{} / {} ({}%)", thousands(used), thousands(max), used * 100 / max.max(1)),
+        None => format!("{} tokens", thousands(used)),
+    }
+}
+
+fn thousands(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Model output can contain anything; control characters would break the layout.
+fn clean(line: &str) -> String {
+    line.replace('\t', "    ").chars().filter(|c| !c.is_control()).collect()
+}
+
+/// Wraps one line at spaces, or mid-word if a word is too long. Never empty.
+fn wrap(line: &str, width: usize) -> Vec<String> {
+    let width = width.max(1);
     let mut out = Vec::new();
-    for raw_line in text.replace('\r', "").lines() {
-        let mut cur = String::new();
-        for ch in raw_line.chars() {
-            cur.push(ch);
-            if cur.chars().count() >= max_width {
-                out.push(std::mem::take(&mut cur));
-            }
-        }
-        if !cur.is_empty() || out.is_empty() {
-            out.push(cur);
-        }
+    let mut rest: Vec<char> = line.chars().collect();
+    while rest.len() > width {
+        let cut = rest[..=width].iter().rposition(|c| *c == ' ').filter(|p| *p > width / 2);
+        let tail = rest.split_off(cut.map_or(width, |p| p + 1));
+        out.push(rest.iter().collect::<String>().trim_end().to_string());
+        rest = tail;
     }
-    if out.len() > max_lines {
-        out.drain(..out.len() - max_lines);
-    }
+    out.push(rest.into_iter().collect());
     out
 }
 
@@ -413,5 +516,136 @@ fn truncate(s: &str, max_width: usize) -> String {
         let mut t: String = s.chars().take(max_width.saturating_sub(3)).collect();
         t.push_str("...");
         t
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crossterm::event::MouseEvent;
+
+    fn text(rows: &[Row]) -> Vec<String> {
+        rows.iter().map(|r| r.iter().map(|s| s.2.as_str()).collect()).collect()
+    }
+
+    fn mouse(s: &mut ConsoleState, kind: MouseEventKind, col: usize, row: usize) {
+        let (column, row) = (col as u16, row as u16);
+        s.handle(&Event::Mouse(MouseEvent { kind, column, row, modifiers: KeyModifiers::NONE }));
+    }
+
+    /// Panel state with 30 log lines and `blocks` blocks of 40 lines each.
+    fn sample(blocks: usize) -> ConsoleState {
+        let mut s = ConsoleState { show_reasoning: true, ui: true, ..Default::default() };
+        for i in 0..30 {
+            s.log(&format!("log {i}"));
+        }
+        for b in 1..=blocks {
+            s.current_block_open = false;
+            s.current_block().text = (0..40).map(|i| format!("b{b} line {i}\n")).collect();
+        }
+        s.context_used = Some(24_801);
+        s.context_max = Some(131_072);
+        s
+    }
+
+    fn find(rows: &[Row], needle: &str) -> Option<(usize, usize)> {
+        text(rows).iter().enumerate().find_map(|(y, l)| l.find(needle).map(|b| (l[..b].chars().count(), y)))
+    }
+
+    #[test]
+    fn frame_fits_the_screen() {
+        for blocks in 0..3 {
+            for (w, h) in [(120, 30), (80, 24), (40, 10), (20, 3), (5, 1), (1, 2), (0, 0)] {
+                assert_eq!(sample(blocks).frame(w, h).len(), h, "{w}x{h}, {blocks} blocks");
+            }
+        }
+        for row in text(&sample(2).frame(100, 30)) {
+            assert!(row.chars().count() <= 100, "{row}");
+        }
+    }
+
+    #[test]
+    fn clear_button_works_wherever_it_is_drawn() {
+        // Several frames and sizes: the click must hit what is on screen.
+        for h in [10, 24, 50] {
+            let mut s = sample(3);
+            for i in 0..5 {
+                s.current_block().text.push_str(&format!("more {i}\n"));
+                let rows = s.frame(100, h);
+                let (x, y) = find(&rows, CLEAR_BTN_LABEL).unwrap();
+                if i == 4 {
+                    mouse(&mut s, MouseEventKind::Down(MouseButton::Left), x, y - 1);
+                    assert_eq!(s.blocks.len(), 3);
+                    mouse(&mut s, MouseEventKind::Down(MouseButton::Left), x + CLEAR_BTN_LABEL.len() - 1, y);
+                }
+            }
+            assert!(s.blocks.is_empty());
+        }
+    }
+
+    #[test]
+    fn clearing_mid_reply_keeps_showing_the_rest() {
+        let mut s = sample(1);
+        s.clear_chat();
+        s.current_block().text.push_str("the rest");
+        assert!(find(&s.frame(100, 30), "the rest").is_some());
+    }
+
+    #[test]
+    fn wheel_scrolls_the_area_under_the_mouse() {
+        let mut s = sample(1);
+        let rows = s.frame(100, 24);
+        let (_, pane) = find(&rows, "b1 line 39").expect("follows the newest line");
+        for _ in 0..100 {
+            mouse(&mut s, MouseEventKind::ScrollUp, 5, pane);
+        }
+        // New text must not move what the user is reading.
+        let block = s.current_block();
+        block.text.push_str("newest\n");
+        block.wrapped = None;
+        let rows = s.frame(100, 24);
+        assert!(find(&rows, "[thinking #1]").is_some());
+        assert!(find(&rows, "newest").is_none());
+        assert!(find(&rows, "log 29").is_some(), "the log stays put");
+
+        for _ in 0..100 {
+            mouse(&mut s, MouseEventKind::ScrollDown, 5, pane);
+        }
+        assert!(find(&s.frame(100, 24), "newest").is_some());
+
+        mouse(&mut s, MouseEventKind::ScrollUp, 5, 0);
+        assert!(find(&s.frame(100, 24), "log 29").is_none());
+    }
+
+    #[test]
+    fn double_click_folds() {
+        let mut s = sample(2);
+        s.frame(100, 24);
+        s.key(&KeyEvent::new(KeyCode::Home, KeyModifiers::NONE));
+        let (x, y) = find(&s.frame(100, 24), "[thinking #1]").unwrap();
+        mouse(&mut s, MouseEventKind::Down(MouseButton::Left), x, y);
+        mouse(&mut s, MouseEventKind::Down(MouseButton::Left), x, y);
+        assert!(s.blocks[0].collapsed && !s.blocks[1].collapsed);
+        assert!(find(&s.frame(100, 24), "▶ [thinking #1] \"b1 line 0").is_some());
+    }
+
+    #[test]
+    fn context_bar() {
+        let mut s = sample(0);
+        let row = text(&s.frame(100, 24)).pop().unwrap();
+        assert!(row.ends_with("context ████░░░░░░░░░░░░░░░░ 24,801 / 131,072 (18%)"), "{row}");
+        assert_eq!(row.chars().count(), 99);
+        s.context_max = None;
+        assert!(text(&s.frame(100, 24)).pop().unwrap().ends_with(" 24,801 tokens"));
+        s.context_used = None;
+        assert!(text(&s.frame(100, 24)).pop().unwrap().ends_with(CLEAR_BTN_LABEL));
+    }
+
+    #[test]
+    fn wrapping() {
+        assert_eq!(wrap("the quick brown fox", 10), ["the quick", "brown fox"]);
+        assert_eq!(wrap("abcdefghij", 4), ["abcd", "efgh", "ij"]);
+        assert_eq!(wrap("", 4), [""]);
+        assert_eq!(clean("a\tb\x1b[31m\r"), "a    b[31m");
     }
 }

@@ -26,7 +26,8 @@ This lets any plugin that asks for Ollama to use models served by llama.cpp's `l
 - **OpenAI passthrough:** anything under `/v1/` goes to llama.cpp untouched.
 - **Codex Desktop compatibility:** `GET /v1/models?client_version=...` (and requests identifying as Codex) returns Codex's catalog format so local models appear in the picker; `POST /v1/responses` flattens `additional_tools`, `type: "namespace"`, and `type: "custom"` tools into flat function tools for llama.cpp and maps tool calls back on the response. Normal Ollama and OpenAI clients are unaffected.
 - **System prompt overrides:** drop any `Masquerade_System_<Name>.txt` files next to the exe to pick one with ↑/↓ arrow keys on startup.
-- **Live reasoning & tool panel (optional):** enable `Show Reasoning:[true]` in `proxy_settings.txt` to keep thinking traces and active tool names visible at the bottom of the console, double-click a header to fold/unfold it, or click `[ Clear Chat ]` (or press `c`) to clear.
+- **Live reasoning & tool panel (optional):** enable `Show Reasoning:[true]` in `proxy_settings.txt` to see thinking traces and tool names below the log. Scroll either area with the mouse wheel, double-click a header to fold/unfold it, or click `[ Clear Chat ]` (or press `c`) to clear.
+- **Context usage:** after each reply, how full the model's context is, e.g. `24,801 / 131,072 (18%)`. A bar at the bottom right of the panel, or a log line without it.
 - **One log line per request**, so you can see exactly what a client calls.
 
 Not supported: pulling, deleting or creating models, embeddings, and Ollama's per-request `num_ctx` / `keep_alive` (llama.cpp's own settings decide those).
@@ -69,7 +70,7 @@ Debug Captures:[false]
   Output Port:[http://127.0.0.1:7410] Strata
   ```
 
-- **Show Reasoning:** shows persistent reasoning blocks and active tool names at the bottom of the console. While enabled, mouse capture is active so you can double-click headers to fold/unfold and click `[ Clear Chat ]` (hold `Shift` to select text normally).
+- **Show Reasoning:** turns the console into a full-screen panel with the log on top, reasoning and tool names below it, and a context bar. Scroll with the mouse wheel, or the arrow keys, `PgUp`/`PgDn`, `Home` and `End` for the reasoning. Hold `Shift` to select text normally. `[ Clear Chat ]` only clears the panel, not the chat in your app.
 - **Debug Captures:** saves raw `/v1/models` and `/v1/responses` traffic into `debug_captures/` next to the exe (debug builds only).
 
 Edit the values inside `[ ]` and restart the proxy. Lines starting with `//` or `#` are ignored. Delete the file to get the defaults back.
@@ -102,7 +103,7 @@ cargo build --release      # target\release\LlaMasquerade.exe
 | `src/handlers.rs` | One handler per Ollama endpoint, Codex-aware `/v1/models` and `/v1/responses`, the `/v1/*` passthrough, and Ollama response rendering. |
 | `src/responses.rs` | Codex Desktop compatibility: `/v1/models` catalog translation, `/v1/responses` tool flattening/restoration, and SSE event observation for the live panel. |
 | `src/prompts.rs` | Discovers `Masquerade_System_*.txt` files next to the exe, runs the ↑/↓ startup picker, and replaces system/developer messages when selected. |
-| `src/console.rs` | `crossterm` console UI: scrolling API log on top, persistent foldable reasoning/tool blocks and `[ Clear Chat ]` button at the bottom. |
+| `src/console.rs` | Console output: plain log lines, or the full-screen `crossterm` panel (log, foldable reasoning/tool blocks, `[ Clear Chat ]`, context bar). |
 | `src/convert.rs` | Translation: Ollama request bodies to llama.cpp ones, and llama.cpp's SSE stream to a stream of `Event`s. |
 | `src/icon.rs` | The 🎭 icon (gold smiling mask in front of a purple frowning one), drawn in code. Only used by `build.rs`. |
 | `build.rs` | Embeds the icon in the Windows exe (needs the Windows SDK's `rc.exe`). |
@@ -118,6 +119,8 @@ Non-obvious decisions worth knowing before changing things:
 - **`/api/show` is partly made up:** it reports a generic `llama` architecture and the capabilities `completion`, `tools` and (if the model takes images) `vision`. The digest in `/api/tags` is a stable hash of the name, not a real sha256.
 - **`/api/version` reports `0.13.0`.** Bump `OLLAMA_VERSION` in `handlers.rs` if a client complains that Ollama is too old.
 - **`localhost` in the settings binds to 127.0.0.1**, not IPv6 `::1`, because many apps connect to 127.0.0.1 specifically.
+- **The panel redraws the whole screen from its state**, at most 30 times a second and on its own thread. Rows are never tracked across redraws, so clicks can't land on stale positions, and streaming doesn't wait for the terminal. While it's open, print with `console::log_line`: a bare `println!` would garble it.
+- **The context bar is prompt plus reply of the latest request**, from `usage` or `timings` (`cache_n` included). `/v1/*` passthrough requests are forwarded unread, so they don't update it or show reasoning; `/v1/responses` does.
 - **It's a plain console app, no GUI.** Double-clicking the exe opens a console; on a startup error it waits for Enter so the message can be read. Ctrl+C exits immediately (no waiting for open streams).
 - **An empty `/api/generate` prompt** is Ollama's "load the model" request; it returns `done_reason: "load"` right away without contacting llama.cpp.
 

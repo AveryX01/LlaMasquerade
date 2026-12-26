@@ -70,27 +70,28 @@ async fn main() {
         }
     };
 
-    println!();
-    println!("Started LlaMasquerade proxy server");
-    println!("Listening for Ollama requests on {}", settings.ollama_url);
-    println!("Show Reasoning: {}", settings.show_reasoning);
+    console::log_line("");
+    console::log_line("Started LlaMasquerade proxy server");
+    console::log_line(format!("Listening for Ollama requests on {}", settings.ollama_url));
+    console::log_line(format!("Show Reasoning: {}", settings.show_reasoning));
     if let Some(ref name) = system_prompt_name {
-        println!("System Prompt Override: {name}");
+        console::log_line(format!("System Prompt Override: {name}"));
     }
     check_backend(&state).await;
-    println!("Press Ctrl+C to stop.");
-    println!("-----------------");
-    console::start_mouse_listener();
+    console::log_line("Press Ctrl+C to stop.");
+    console::log_line("-----------------");
+    console::start_panel();
 
     tokio::spawn(async {
         if tokio::signal::ctrl_c().await.is_ok() {
             console::shutdown();
-            println!("\nProxy stopped.");
+            println!("Proxy stopped.");
             std::process::exit(0);
         }
     });
 
     if let Err(e) = axum::serve(listener, app).await {
+        console::shutdown();
         eprintln!("Server error: {e}");
         exit_after_enter(1);
     }
@@ -128,12 +129,12 @@ async fn check_backend(state: &AppState) {
                 .ok()
                 .and_then(|v| v["data"].as_array().map(Vec::len))
                 .unwrap_or(0);
-            println!("Server found on {} ({count} models)", state.backend);
+            console::log_line(format!("Server found on {} ({count} models)", state.backend));
         }
-        Ok(r) => println!("Something answered on {} but not like a model server (HTTP {})", state.backend, r.status()),
+        Ok(r) => console::log_line(format!("Something answered on {} but not like a model server (HTTP {})", state.backend, r.status())),
         Err(_) => {
-            println!("Server NOT found on {}", state.backend);
-            println!("  Start it whenever; requests will work as soon as it's up.");
+            console::log_line(format!("Server NOT found on {}", state.backend));
+            console::log_line("  Start it whenever; requests will work as soon as it's up.");
         }
     }
 }

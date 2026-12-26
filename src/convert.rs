@@ -39,6 +39,8 @@ pub struct Stats {
     pub prompt_ns: u64,
     pub eval_tokens: u64,
     pub eval_ns: u64,
+    /// Everything in the context after this reply, cached prompt tokens included.
+    pub context_tokens: u64,
 }
 
 /// Ollama sometimes sends `name:latest`; llama.cpp ids never have that tag.
@@ -338,6 +340,8 @@ fn read_stats(v: &Value, stats: &mut Stats) {
         stats.prompt_ns = ns(&t["prompt_ms"]);
         stats.eval_tokens = t["predicted_n"].as_u64().unwrap_or(stats.eval_tokens);
         stats.eval_ns = ns(&t["predicted_ms"]);
+        // `prompt_n` leaves out the part of the prompt that was already cached.
+        stats.context_tokens = t["cache_n"].as_u64().unwrap_or(0) + stats.prompt_tokens + stats.eval_tokens;
     }
     let u = &v["usage"];
     if u.is_object() {
@@ -346,6 +350,25 @@ fn read_stats(v: &Value, stats: &mut Stats) {
         }
         if stats.eval_tokens == 0 {
             stats.eval_tokens = u["completion_tokens"].as_u64().unwrap_or(0);
+        }
+        if let (Some(p), Some(c)) = (u["prompt_tokens"].as_u64(), u["completion_tokens"].as_u64()) {
+            stats.context_tokens = p + c;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn context_counts_cached_prompt_tokens() {
+        let timings = json!({ "timings": { "cache_n": 900, "prompt_n": 100, "predicted_n": 50 } });
+        let usage = json!({ "usage": { "prompt_tokens": 1000, "completion_tokens": 50 } });
+        for chunks in [vec![&timings], vec![&usage], vec![&usage, &timings], vec![&timings, &usage]] {
+            let mut stats = Stats::default();
+            chunks.iter().for_each(|c| read_stats(c, &mut stats));
+            assert_eq!(stats.context_tokens, 1050);
         }
     }
 }

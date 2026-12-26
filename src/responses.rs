@@ -228,6 +228,12 @@ pub fn rewrite_sse_data_line(line: &str, map: &HashMap<String, ToolMeta>) -> Str
     }
 }
 
+/// Sends a response object's token counts to the context bar.
+pub fn observe_usage(response: &Value) {
+    let count = |key: &str| response["usage"][key].as_u64().unwrap_or(0);
+    crate::console::set_context_used(count("input_tokens") + count("output_tokens"));
+}
+
 /// Inspects a `/v1/responses` SSE `data:` line for live reasoning deltas
 /// and tool call activity, forwarding them to the console UI.
 pub fn observe_sse_event(line: &str) {
@@ -255,12 +261,16 @@ pub fn observe_sse_event(line: &str) {
                     } else {
                         format!("{ns}.{name}")
                     };
-                    crate::console::set_tool(Some(&label));
+                    crate::console::set_tool(&label);
                 }
                 _ => {}
             }
         }
-        "response.completed" => crate::console::finish_turn(),
+        // "incomplete" is a reply cut off by its token limit
+        "response.completed" | "response.incomplete" => {
+            observe_usage(&v["response"]);
+            crate::console::finish_turn();
+        }
         _ => {}
     }
 }

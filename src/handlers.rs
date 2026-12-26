@@ -28,6 +28,9 @@ type St = State<Arc<AppState>>;
 /// so this just needs to be recent enough.
 const OLLAMA_VERSION: &str = "0.13.0";
 
+/// Reported when the server doesn't say how big a model's context is.
+const DEFAULT_CONTEXT: u64 = 4096;
+
 pub async fn root() -> &'static str {
     "Ollama is running"
 }
@@ -61,7 +64,7 @@ pub async fn ps(State(st): St) -> Response {
                     let mut e = model_entry(m);
                     e["expires_at"] = "2099-01-01T00:00:00Z".into();
                     e["size_vram"] = 0.into();
-                    e["context_length"] = context_length(m).into();
+                    e["context_length"] = context_length(m).unwrap_or(DEFAULT_CONTEXT).into();
                     e
                 })
                 .collect();
@@ -92,7 +95,7 @@ pub async fn show(State(st): St, body: Bytes) -> Response {
     if inputs.as_array().is_some_and(|a| a.iter().any(|x| x == "image")) {
         capabilities.push("vision");
     }
-    let ctx = context_length(m);
+    let ctx = context_length(m).unwrap_or(DEFAULT_CONTEXT);
     Json(json!({
         "license": "",
         "modelfile": "",
@@ -147,8 +150,8 @@ fn details() -> Value {
 }
 
 /// The context size the router actually starts the model with (`--ctx-size`),
-/// falling back to the model's trained maximum.
-fn context_length(m: &Value) -> u64 {
+/// falling back to what the server reports for the model.
+fn context_length(m: &Value) -> Option<u64> {
     let args = m["status"]["args"].as_array().map(Vec::as_slice).unwrap_or(&[]);
     args.iter()
         .position(|a| a == "--ctx-size" || a == "-c")
@@ -157,7 +160,18 @@ fn context_length(m: &Value) -> u64 {
         .and_then(|s| s.parse().ok())
         .filter(|n| *n > 0)
         .or_else(|| m["context_length"].as_u64())
-        .unwrap_or(4096)
+        .or_else(|| m["meta"]["n_ctx"].as_u64())
+}
+
+/// Looks up the model's context size for the context bar, without holding up the request.
+fn track_context_max(st: &Arc<AppState>, model: &str) {
+    let (st, model) = (st.clone(), model.to_string());
+    tokio::spawn(async move {
+        let models = backend_models(&st).await.unwrap_or_default();
+        // A one-model server answers to any name.
+        let m = models.iter().find(|m| m["id"] == model.as_str()).or(models.first().filter(|_| models.len() == 1));
+        console::set_context_max(m.and_then(context_length));
+    });
 }
 
 fn created_at(m: &Value) -> String {
@@ -200,6 +214,7 @@ pub async fn chat(State(st): St, body: Bytes) -> Response {
         prompts::apply_to_chat(&mut backend_req, text);
     }
     console::start_turn();
+    track_context_max(&st, &model);
     match post(&st, "/v1/chat/completions", &backend_req).await {
         Ok(resp) => reply(convert::events(resp, Kind::Chat), model, Shape::Chat, stream, start).await,
         Err(e) => {
@@ -246,6 +261,8 @@ pub async fn generate(State(st): St, body: Bytes) -> Response {
         Kind::Chat => "generate",
     };
     log_model(what, &model, stream);
+    console::start_turn();
+    track_context_max(&st, &model);
     match post(&st, path, &backend_req).await {
         Ok(resp) => reply(convert::events(resp, kind), model, Shape::Generate, stream, start).await,
         Err(e) => e,
@@ -271,11 +288,12 @@ async fn reply(
                 }
                 Event::ToolCalls(c) => {
                     if let Some(name) = c.first().and_then(|v| v["function"]["name"].as_str()) {
-                        console::set_tool(Some(name));
+                        console::set_tool(name);
                     }
                     chunk(&model, shape, "", None, Some(c), None, start)
                 }
                 Event::Done(s) => {
+                    console::set_context_used(s.context_tokens);
                     console::finish_turn();
                     chunk(&model, shape, "", None, None, Some(&s), start)
                 }
@@ -298,11 +316,16 @@ async fn reply(
     while let Some(ev) = events.next().await {
         match ev {
             Event::Text(t) => text.push_str(&t),
-            Event::Thinking(t) => thinking.push_str(&t),
+            Event::Thinking(t) => {
+                console::append_reasoning(&t);
+                thinking.push_str(&t);
+            }
             Event::ToolCalls(c) => tools = Some(c),
             Event::Done(s) => stats = s,
         }
     }
+    console::set_context_used(stats.context_tokens);
+    console::finish_turn();
     let thinking = (!thinking.is_empty()).then_some(thinking.as_str());
     Json(chunk(&model, shape, &text, thinking, tools, Some(&stats), start)).into_response()
 }
@@ -373,7 +396,7 @@ pub async fn v1_models(State(st): St, req: Request) -> Response {
 
     match backend_models(&st).await {
         Ok(models) => {
-            let catalog = resp_tx::codex_models_catalog(&models, context_length);
+            let catalog = resp_tx::codex_models_catalog(&models, |m| context_length(m).unwrap_or(DEFAULT_CONTEXT));
             #[cfg(debug_assertions)]
             if st.debug_captures {
                 let id = debug_capture::next_id();
@@ -422,6 +445,7 @@ pub async fn responses(State(st): St, req: Request) -> Response {
 
     let (send_body, tool_map) = match serde_json::from_slice::<Value>(&bytes) {
         Ok(parsed) => {
+            track_context_max(&st, parsed["model"].as_str().unwrap_or(""));
             let (mut rewritten, map) = resp_tx::rewrite_request(&parsed);
             if let Some(ref text) = st.system_override {
                 prompts::apply_to_responses(&mut rewritten, text);
@@ -511,10 +535,12 @@ pub async fn responses(State(st): St, req: Request) -> Response {
                 }
                 let final_bytes = if let Ok(mut v) = serde_json::from_slice::<Value>(&resp_bytes) {
                     resp_tx::rewrite_response_value(&mut v, &tool_map);
+                    resp_tx::observe_usage(&v);
                     Bytes::from(serde_json::to_vec(&v).unwrap_or_else(|_| resp_bytes.to_vec()))
                 } else {
                     resp_bytes
                 };
+                console::finish_turn();
                 b.body(Body::from(final_bytes)).unwrap()
             }
         }
@@ -649,14 +675,14 @@ mod debug_capture {
 
     pub fn write_file(dir: &Path, name: &str, contents: &str) -> Option<PathBuf> {
         if let Err(e) = std::fs::create_dir_all(dir) {
-            eprintln!("  [debug] could not create {}: {e}", dir.display());
+            console::log_line(format!("  [debug] could not create {}: {e}", dir.display()));
             return None;
         }
         let path = dir.join(name);
         match std::fs::write(&path, contents) {
             Ok(()) => Some(path),
             Err(e) => {
-                eprintln!("  [debug] could not write {}: {e}", path.display());
+                console::log_line(format!("  [debug] could not write {}: {e}", path.display()));
                 None
             }
         }
@@ -672,7 +698,7 @@ mod debug_capture {
             "body": serde_json::from_slice::<Value>(body).unwrap_or_else(|_| Value::String(String::from_utf8_lossy(body).into_owned())),
         });
         if let Some(p) = write_file(&dir, &name, &serde_json::to_string_pretty(&payload).unwrap_or_default()) {
-            println!("  [debug] saved {}", p.display());
+            console::log_line(format!("  [debug] saved {}", p.display()));
         }
     }
 
@@ -696,8 +722,8 @@ mod debug_capture {
     pub fn save_resp_body(path: &Path, body: &[u8]) {
         let formatted = format_body(body);
         match std::fs::write(path, formatted) {
-            Ok(()) => println!("  [debug] saved {}", path.display()),
-            Err(e) => eprintln!("  [debug] could not write {}: {e}", path.display()),
+            Ok(()) => console::log_line(format!("  [debug] saved {}", path.display())),
+            Err(e) => console::log_line(format!("  [debug] could not write {}: {e}", path.display())),
         }
     }
 }
@@ -727,7 +753,7 @@ async fn post(st: &AppState, path: &str, body: &Value) -> Result<reqwest::Respon
         .ok()
         .and_then(|v| v["error"]["message"].as_str().map(String::from))
         .unwrap_or(text);
-    eprintln!("llama.cpp {path} answered {status}: {msg}");
+    console::log_line(format!("Server answered {path} with {status}: {msg}"));
     Err(error(status, msg))
 }
 
