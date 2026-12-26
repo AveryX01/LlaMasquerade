@@ -39,7 +39,7 @@ Run `LlaMasquerade.exe` (double-click it or start it from a terminal). It opens 
 ```
 Settings loaded from ...\proxy_settings.txt
 
-Started LlaMasquerade proxy server
+Started LlaMasquerade v1.04 proxy server
 Listening for Ollama requests on http://localhost:11434
 Server found on http://127.0.0.1:2950 (5 models)
 Press Ctrl+C to stop.
@@ -121,6 +121,7 @@ Non-obvious decisions worth knowing before changing things:
 - **`localhost` in the settings binds to 127.0.0.1**, not IPv6 `::1`, because many apps connect to 127.0.0.1 specifically.
 - **The panel redraws the whole screen from its state**, at most 30 times a second and on its own thread. Rows are never tracked across redraws, so clicks can't land on stale positions, and streaming doesn't wait for the terminal. While it's open, print with `console::log_line`: a bare `println!` would garble it.
 - **The context bar is prompt plus reply of the latest request**, from `usage` or `timings` (`cache_n` included). `/v1/*` passthrough requests are forwarded unread, so they don't update it or show reasoning; `/v1/responses` does.
+- **The version shown in the app comes from `Cargo.toml`:** `1.4.0` is shown as `v1.04`. Bump it before tagging a release.
 - **It's a plain console app, no GUI.** Double-clicking the exe opens a console; on a startup error it waits for Enter so the message can be read. Ctrl+C exits immediately (no waiting for open streams).
 - **An empty `/api/generate` prompt** is Ollama's "load the model" request; it returns `done_reason: "load"` right away without contacting llama.cpp.
 

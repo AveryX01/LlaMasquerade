@@ -22,6 +22,11 @@ pub struct AppState {
     pub debug_captures: bool,
 }
 
+/// Cargo's `1.4.0`, written like the release tags: `v1.04`.
+pub fn version() -> String {
+    format!("v{}.{:0>2}", env!("CARGO_PKG_VERSION_MAJOR"), env!("CARGO_PKG_VERSION_MINOR"))
+}
+
 #[tokio::main]
 async fn main() {
     print!("\x1b]0;LlaMasquerade\x07"); // console window title
@@ -71,7 +76,7 @@ async fn main() {
     };
 
     console::log_line("");
-    console::log_line("Started LlaMasquerade proxy server");
+    console::log_line(format!("Started LlaMasquerade {} proxy server", version()));
     console::log_line(format!("Listening for Ollama requests on {}", settings.ollama_url));
     console::log_line(format!("Show Reasoning: {}", settings.show_reasoning));
     if let Some(ref name) = system_prompt_name {

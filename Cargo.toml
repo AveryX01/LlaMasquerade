@@ -1,6 +1,6 @@
 [package]
 name = "llamasquerade"
-version = "0.1.0"
+version = "1.4.0" # shown as v1.04, like the release tags
 edition = "2024"
 description = "llama.cpp in an Ollama costume: a tiny Ollama-API proxy in front of a llama.cpp server"
 license = "GPL-3.0-or-later"

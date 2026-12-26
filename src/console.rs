@@ -2,7 +2,7 @@
 //!
 //! - **Plain** (default): ordinary scrolling log lines.
 //! - **Panel** (`Show Reasoning`): full-screen `crossterm` UI on the alternate
-//!   screen. API log on top, scrollable reasoning below it, and a fixed bottom
+//!   screen. Title row with the version, API log, scrollable reasoning below it, and a fixed bottom
 //!   row with `[ Clear Chat ]` and the context bar.
 //!
 //! In panel mode one thread owns the screen: it handles input and redraws at
@@ -32,6 +32,7 @@ const MAX_LOG_LINES: usize = 1000;
 const FRAME: Duration = Duration::from_millis(33);
 const DOUBLE_CLICK: Duration = Duration::from_millis(450);
 const WHEEL_LINES: isize = 3;
+const TITLE: &str = "LlaMasquerade";
 const CLEAR_BTN_LABEL: &str = "[ Clear Chat ]";
 const CLEAR_BTN_COL: usize = 2;
 const BAR_CELLS: usize = 20;
@@ -375,7 +376,14 @@ impl ConsoleState {
             return rows;
         }
 
-        let body = height - 1; // the bottom row is always the status row
+        // The bottom row is always the status row; the title gives way on tiny screens.
+        let title_h = usize::from(height >= 6);
+        let body = height - 1 - title_h;
+        if title_h > 0 {
+            let version = crate::version();
+            let gap = width.saturating_sub(TITLE.len() + version.len() + 3);
+            rows.push(plain(Color::DarkGrey, truncate(&format!("  {TITLE}{}{version}", " ".repeat(gap)), width)));
+        }
         let pane = self.pane_lines(width);
         // The reasoning gets at most 60% of the height (plus its separator).
         let pane_h = pane.len().min(body * 3 / 5);
@@ -384,7 +392,7 @@ impl ConsoleState {
         let log: Vec<String> = self.log.iter().flat_map(|l| wrap(l, width)).collect();
         let start = self.log_scroll.start(log.len(), log_h);
         rows.extend(log.into_iter().skip(start).take(log_h).map(|l| plain(Color::Reset, l)));
-        rows.resize(log_h, Row::new());
+        rows.resize(title_h + log_h, Row::new());
 
         if pane_h > 0 {
             let start = self.pane_scroll.start(pane.len(), pane_h);
@@ -639,6 +647,14 @@ mod tests {
         assert!(text(&s.frame(100, 24)).pop().unwrap().ends_with(" 24,801 tokens"));
         s.context_used = None;
         assert!(text(&s.frame(100, 24)).pop().unwrap().ends_with(CLEAR_BTN_LABEL));
+    }
+
+    #[test]
+    fn version_is_top_right() {
+        let row = text(&sample(1).frame(100, 24)).remove(0);
+        assert!(row.starts_with("  LlaMasquerade ") && row.ends_with(&crate::version()), "{row}");
+        assert_eq!(row.chars().count(), 99);
+        assert!(crate::version().starts_with("v1."));
     }
 
     #[test]
