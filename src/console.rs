@@ -3,7 +3,7 @@
 //! - **Plain** (default): ordinary scrolling log lines.
 //! - **Panel** (`Show Reasoning`): full-screen `crossterm` UI on the alternate
 //!   screen. Title row with the version, API log, scrollable reasoning below it, and a fixed bottom
-//!   row with `[ Clear Chat ]` and the context bar.
+//!   row with `[ Clear Chat ]`, `[ Return To Start ]`, and the context bar.
 //!
 //! In panel mode one thread owns the screen: it handles input and redraws at
 //! most every [`FRAME`]. Everything else only changes the state and sets
@@ -13,7 +13,10 @@
 use std::collections::VecDeque;
 use std::io::{self, Write};
 use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+
+use tokio::sync::oneshot;
 
 use crossterm::cursor::{Hide, MoveTo, Show};
 use crossterm::event::{
@@ -35,6 +38,9 @@ const WHEEL_LINES: isize = 3;
 const TITLE: &str = "LlaMasquerade";
 const CLEAR_BTN_LABEL: &str = "[ Clear Chat ]";
 const CLEAR_BTN_COL: usize = 2;
+const RESTART_BTN_LABEL: &str = "[ Return To Start ]";
+const RESTART_BTN_GAP: usize = 2;
+const RESTART_BTN_COL: usize = CLEAR_BTN_COL + CLEAR_BTN_LABEL.len() + RESTART_BTN_GAP;
 const BAR_CELLS: usize = 20;
 
 struct ReasoningBlock {
@@ -93,6 +99,8 @@ struct ConsoleState {
     header_rows: Vec<(usize, usize)>,
     clear_btn_row: Option<usize>,
     last_click: Option<(Instant, usize)>,
+    restarting: bool,
+    restart_tx: Option<oneshot::Sender<()>>,
 }
 
 /// A colored piece of a row.
@@ -105,9 +113,14 @@ fn plain(color: Color, text: impl Into<String>) -> Row {
 }
 
 static STATE: OnceLock<Mutex<ConsoleState>> = OnceLock::new();
+static UI_THREAD: OnceLock<Mutex<Option<JoinHandle<()>>>> = OnceLock::new();
 
 fn state() -> MutexGuard<'static, ConsoleState> {
     STATE.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn ui_thread() -> MutexGuard<'static, Option<JoinHandle<()>>> {
+    UI_THREAD.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Initializes the console renderer with the `Show Reasoning` setting.
@@ -115,23 +128,28 @@ pub fn init(show_reasoning: bool) {
     state().show_reasoning = show_reasoning;
 }
 
-/// Opens the panel if `Show Reasoning` is enabled. Falls back to plain mode if
-/// the terminal can't do it.
-pub fn start_panel() {
+/// Opens the panel if `Show Reasoning` is enabled. Returns a receiver that fires
+/// when the user clicks `[ Return To Start ]`. Falls back to plain mode if the
+/// terminal can't do it.
+pub fn start_panel() -> Option<oneshot::Receiver<()>> {
     let mut s = state();
     if !s.show_reasoning || terminal::enable_raw_mode().is_err() {
-        return;
+        return None;
     }
     if execute!(io::stdout(), EnterAlternateScreen, EnableMouseCapture, DisableLineWrap, Hide).is_err() {
         let _ = execute!(io::stdout(), Show, EnableLineWrap, DisableMouseCapture, LeaveAlternateScreen);
         let _ = terminal::disable_raw_mode();
-        return;
+        return None;
     }
+    let (tx, rx) = oneshot::channel();
     s.ui = true;
     s.dirty = true;
+    s.restarting = false;
+    s.restart_tx = Some(tx);
     s.log_printed = s.log.len();
     drop(s);
-    std::thread::spawn(ui_loop);
+    *ui_thread() = Some(std::thread::spawn(ui_loop));
+    Some(rx)
 }
 
 fn ui_loop() {
@@ -149,6 +167,10 @@ fn ui_loop() {
         }
 
         let mut s = state();
+        if s.restarting {
+            leave_terminal(&mut s);
+            return;
+        }
         if !s.ui {
             return;
         }
@@ -187,18 +209,44 @@ fn draw(rows: &[Row]) -> io::Result<()> {
     out.flush()
 }
 
+fn leave_terminal(s: &mut ConsoleState) {
+    if !s.ui {
+        return;
+    }
+    s.ui = false;
+    s.restart_tx = None;
+    let _ = execute!(io::stdout(), Show, EnableLineWrap, DisableMouseCapture, LeaveAlternateScreen);
+    let _ = terminal::disable_raw_mode();
+}
+
 /// Closes the panel and prints its log to the normal screen, so it isn't lost.
 pub fn shutdown() {
     let mut s = state();
     if !s.ui {
         return;
     }
-    s.ui = false;
-    let _ = execute!(io::stdout(), Show, EnableLineWrap, DisableMouseCapture, LeaveAlternateScreen);
-    let _ = terminal::disable_raw_mode();
+    leave_terminal(&mut s);
     for line in s.log.iter().skip(s.log_printed) {
         println!("{line}");
     }
+}
+
+/// Waits for the panel thread to finish restoring the terminal before returning
+/// to the startup selection screen.
+pub fn wait_for_panel() {
+    let handle = ui_thread().take();
+    if let Some(h) = handle {
+        let _ = h.join();
+    }
+    let mut s = state();
+    leave_terminal(&mut s);
+}
+
+/// Clears session state (logs, reasoning, context) before a fresh startup cycle.
+pub fn reset() {
+    let mut s = state();
+    let show_reasoning = s.show_reasoning;
+    *s = ConsoleState { show_reasoning, ..Default::default() };
 }
 
 /// One line in the log.
@@ -344,24 +392,47 @@ impl ConsoleState {
     }
 
     fn click(&mut self, col: usize, row: usize) {
-        let btn_cols = CLEAR_BTN_COL..CLEAR_BTN_COL + CLEAR_BTN_LABEL.len();
-        if self.clear_btn_row == Some(row) && btn_cols.contains(&col) {
-            self.clear_chat();
-            return;
+        if self.clear_btn_row == Some(row) {
+            let clear_cols = CLEAR_BTN_COL..CLEAR_BTN_COL + CLEAR_BTN_LABEL.len();
+            if clear_cols.contains(&col) {
+                self.clear_chat();
+                return;
+            }
+            let restart_cols = RESTART_BTN_COL..RESTART_BTN_COL + RESTART_BTN_LABEL.len();
+            if restart_cols.contains(&col) {
+                if let Some(tx) = self.restart_tx.take() {
+                    self.restarting = true;
+                    let _ = tx.send(());
+                }
+                return;
+            }
         }
 
-        // Double-click on a block header folds / unfolds it.
+        // Double-click on a block header folds / unfolds that block;
+        // double-click anywhere else in the reasoning pane collapses all blocks.
         let now = Instant::now();
         let double = self.last_click.is_some_and(|(t, r)| r == row && now.duration_since(t) <= DOUBLE_CLICK);
         self.last_click = Some((now, row));
         if !double {
             return;
         }
-        let Some(id) = self.header_rows.iter().find(|(r, _)| *r == row).map(|(_, id)| *id) else { return };
-        if let Some(block) = self.blocks.iter_mut().find(|b| b.id == id) {
-            block.collapsed = !block.collapsed;
-            self.last_click = None;
-            self.dirty = true;
+        if let Some(id) = self.header_rows.iter().find(|(r, _)| *r == row).map(|(_, id)| *id) {
+            if let Some(block) = self.blocks.iter_mut().find(|b| b.id == id) {
+                block.collapsed = !block.collapsed;
+                self.last_click = None;
+                self.dirty = true;
+            }
+            return;
+        }
+        if self.pane_row.is_some_and(|r| row >= r) && self.clear_btn_row.is_some_and(|btn| row < btn) {
+            if self.blocks.iter().any(|b| !b.collapsed) {
+                for block in &mut self.blocks {
+                    block.collapsed = true;
+                }
+                self.pane_scroll = Scroll::default();
+                self.last_click = None;
+                self.dirty = true;
+            }
         }
     }
 
@@ -446,11 +517,14 @@ impl ConsoleState {
         lines
     }
 
-    /// `[ Clear Chat ]` on the left, the context bar on the right.
+    /// `[ Clear Chat ]  [ Return To Start ]` on the left, the context bar on the right.
     fn status_row(&self, width: usize) -> Row {
-        let mut row = vec![Span(Color::Red, true, format!("{}{CLEAR_BTN_LABEL}", " ".repeat(CLEAR_BTN_COL)))];
+        let mut row = vec![
+            Span(Color::Red, true, format!("{}{CLEAR_BTN_LABEL}", " ".repeat(CLEAR_BTN_COL))),
+            Span(Color::Yellow, true, format!("{}{RESTART_BTN_LABEL}", " ".repeat(RESTART_BTN_GAP))),
+        ];
         let Some(used) = self.context_used else { return row };
-        let left = CLEAR_BTN_COL + CLEAR_BTN_LABEL.len();
+        let left = RESTART_BTN_COL + RESTART_BTN_LABEL.len();
 
         let text = context_text(used, self.context_max);
         let mut right = vec![Span(Color::Grey, false, format!(" {text}"))];
@@ -638,6 +712,28 @@ mod tests {
     }
 
     #[test]
+    fn double_click_in_pane_collapses_all() {
+        let mut s = sample(2);
+        let rows = s.frame(100, 24);
+        let (x, y) = find(&rows, "b2 line 39").unwrap();
+        mouse(&mut s, MouseEventKind::Down(MouseButton::Left), x, y);
+        mouse(&mut s, MouseEventKind::Down(MouseButton::Left), x, y);
+        assert!(s.blocks.iter().all(|b| b.collapsed));
+    }
+
+    #[test]
+    fn return_to_start_button_fires_signal() {
+        let mut s = sample(1);
+        let (tx, mut rx) = oneshot::channel();
+        s.restart_tx = Some(tx);
+        let rows = s.frame(100, 24);
+        let (x, y) = find(&rows, RESTART_BTN_LABEL).unwrap();
+        mouse(&mut s, MouseEventKind::Down(MouseButton::Left), x, y);
+        assert!(s.restarting);
+        assert!(rx.try_recv().is_ok());
+    }
+
+    #[test]
     fn context_bar() {
         let mut s = sample(0);
         let row = text(&s.frame(100, 24)).pop().unwrap();
@@ -646,7 +742,7 @@ mod tests {
         s.context_max = None;
         assert!(text(&s.frame(100, 24)).pop().unwrap().ends_with(" 24,801 tokens"));
         s.context_used = None;
-        assert!(text(&s.frame(100, 24)).pop().unwrap().ends_with(CLEAR_BTN_LABEL));
+        assert!(text(&s.frame(100, 24)).pop().unwrap().ends_with(RESTART_BTN_LABEL));
     }
 
     #[test]

@@ -11,11 +11,13 @@ const KEY_OLLAMA: &str = "Default Ollama Address";
 const KEY_BACKEND: &str = "Output Port";
 const KEY_SHOW_REASONING: &str = "Show Reasoning";
 const KEY_DEBUG_CAPTURES: &str = "Debug Captures";
+const KEY_DUMP_SYSTEM_PROMPT: &str = "Dump_SystemPrompt";
 
 const DEFAULT_OLLAMA: &str = "http://localhost:11434";
 const DEFAULT_BACKEND: &str = "http://127.0.0.1:2950";
 const DEFAULT_SHOW_REASONING: bool = false;
 const DEFAULT_DEBUG_CAPTURES: bool = false;
+const DEFAULT_DUMP_SYSTEM_PROMPT: bool = false;
 
 const TEMPLATE: &str = "\
 // LlaMasquerade settings. Edit the values inside [ ], then restart the proxy.
@@ -36,6 +38,10 @@ Show Reasoning:[false]
 
 // Save raw /v1/models and /v1/responses payloads into debug_captures/ (debug builds only).
 Debug Captures:[false]
+
+// Dump all original system/developer messages to Dump_SystemN.txt next to the exe.
+// Existing dumps are kept; identical consecutive prompts are skipped.
+Dump_SystemPrompt:[false]
 ";
 
 #[derive(Debug, PartialEq)]
@@ -58,6 +64,8 @@ pub struct Settings {
     /// Whether to write raw request/response debug captures.
     #[cfg_attr(not(debug_assertions), allow(dead_code))]
     pub debug_captures: bool,
+    /// Whether to write the original system prompt to numbered dump files.
+    pub dump_system_prompt: bool,
 }
 
 pub fn load() -> Settings {
@@ -66,6 +74,7 @@ pub fn load() -> Settings {
     let mut backends = Vec::new();
     let mut show_reasoning = DEFAULT_SHOW_REASONING;
     let mut debug_captures = DEFAULT_DEBUG_CAPTURES;
+    let mut dump_system_prompt = DEFAULT_DUMP_SYSTEM_PROMPT;
 
     match std::fs::read_to_string(&path) {
         Ok(text) => {
@@ -79,6 +88,8 @@ pub fn load() -> Settings {
                     show_reasoning = parse_bool(&value).unwrap_or(DEFAULT_SHOW_REASONING);
                 } else if key.eq_ignore_ascii_case(KEY_DEBUG_CAPTURES) {
                     debug_captures = parse_bool(&value).unwrap_or(DEFAULT_DEBUG_CAPTURES);
+                } else if key.eq_ignore_ascii_case(KEY_DUMP_SYSTEM_PROMPT) {
+                    dump_system_prompt = parse_bool(&value).unwrap_or(DEFAULT_DUMP_SYSTEM_PROMPT);
                 } else {
                     println!("Ignoring unknown setting \"{key}\" in {FILE_NAME}");
                 }
@@ -108,6 +119,7 @@ pub fn load() -> Settings {
         backends,
         show_reasoning,
         debug_captures,
+        dump_system_prompt,
     }
 }
 
@@ -216,6 +228,7 @@ mod tests {
                 (KEY_BACKEND.to_string(), DEFAULT_BACKEND.to_string()),
                 (KEY_SHOW_REASONING.to_string(), "false".to_string()),
                 (KEY_DEBUG_CAPTURES.to_string(), "false".to_string()),
+                (KEY_DUMP_SYSTEM_PROMPT.to_string(), "false".to_string()),
             ]
         );
     }
