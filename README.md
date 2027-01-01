@@ -40,7 +40,7 @@ Run `LlaMasquerade.exe` (double-click it or start it from a terminal). It opens 
 ```
 Settings loaded from ...\proxy_settings.txt
 
-Started LlaMasquerade v1.04 proxy server
+Started LlaMasquerade v1.05 proxy server
 Listening for Ollama requests on http://localhost:11434
 Server found on http://127.0.0.1:2950 (5 models)
 Press Ctrl+C to stop.
@@ -127,7 +127,7 @@ Non-obvious decisions worth knowing before changing things:
 - **The context bar is prompt plus reply of the latest request**, from `usage` or `timings` (`cache_n` included). `/v1/*` passthrough requests are forwarded unread, so they don't update it or show reasoning; `/v1/responses` does.
 - **Anthropic `/v1/models` exposes a single `claude-sonnet-4-5` entry (`anthropic_family_tier: "sonnet"`, `is_family_default: true`).** Claude Desktop rejects models without `anthropic_family_tier` during discovery and silently filters out `id`s containing competitor names (`qwen`, `gemma`, `gpt`, etc.), even with a `claude-` prefix and after passing the `max_tokens: 1` probe. Keeping one `claude-sonnet-4-5` alias controlled by the startup picker (and echoing that requested ID back in `/v1/messages` responses) avoids per-model aliasing clutter.
 - **`[ Return To Start ]` aborts the `axum::serve` task immediately** instead of graceful shutdown, so open SSE streams don't block returning to the startup pickers or keep the port bound.
-- **The version shown in the app comes from `Cargo.toml`:** `1.4.0` is shown as `v1.04`. Bump it before tagging a release.
+- **The version shown in the app comes from `Cargo.toml`:** `1.5.0` is shown as `v1.05`. Bump it before tagging a release.
 - **It's a plain console app, no GUI.** Double-clicking the exe opens a console; on a startup error it waits for Enter so the message can be read. Ctrl+C exits immediately (no waiting for open streams).
 - **An empty `/api/generate` prompt** is Ollama's "load the model" request; it returns `done_reason: "load"` right away without contacting llama.cpp.
 
